@@ -143,7 +143,7 @@ The setup script prints the upcoming switch times so you can check them. To chan
 - **The PC works out the schedule.** The setup script calculates the sun's position for your location and saves every switch time for the next 3 years. Run the setup script again before the schedule runs out; the board stays in day mode once it has.
 - **The board only compares times.** A small shell script on the board checks the schedule once a minute. When it is time to switch, it restarts `rkipc` with the day or night settings, which interrupts the video for about 5 seconds. This avoids running Python on the board, because the Luckfox Pico Plus has only about 9 MB of free memory.
 - **The board's clock comes from the internet.** The board has no battery-backed clock, so after each boot the script sets the time over NTP and resyncs every 6 hours. It stops the board's own `ntpd` service for this, because that service holds the NTP port. Until the first sync, it doesn't switch, and the camera stays in day mode, which is how it boots. If the board has no internet access, run `python luckfox_meteor_setup.py --sync-time` after each boot to set its clock from your PC.
-- **Day mode has its own exposure setting.** `--day-exposure auto` uses the factory auto-exposure. A fixed time such as `1/1000` uses manual exposure, with automatic gain setting the brightness; this is a fallback if auto-exposure gives a white frame. The board remembers the choice, so later runs of the setup script keep it.
+- **Day mode uses a fixed exposure with automatic gain.** The factory auto-exposure never goes shorter than 1/100 s, because of the 50 Hz anti-flicker setting that `rkipc` always applies, and at 1/100 s a sunlit sky is completely white. With a manual exposure such as the default `1/1000`, the camera still adjusts the gain automatically, so the picture adapts to the light. `--day-exposure auto` is still available; it works in dim light but gives a white frame in sunshine. The board remembers the choice, so later runs of the setup script keep it.
 
 ### Files on the board
 
@@ -278,7 +278,7 @@ Use `--proc-width 640`, or switch to the small stream with `--source rtsp://192.
 Run `--status`. If it shows "synced: no" and the log says NTP is unavailable, the board can't reach the internet. Run `python luckfox_meteor_setup.py --sync-time` to set its clock from your PC.
 
 **The day picture is too dark or too bright**
-Switch between `--daynight --day-exposure auto` and a fixed time. With a fixed time, try `1/500` for a brighter picture or `1/2000` for a darker one.
+Try another fixed time: `--daynight --day-exposure 1/500` for a brighter picture or `1/2000` for a darker one. Avoid `auto` for daytime: it gives a white frame in sunshine.
 
 **VLC can't open the stream**
 On Ubuntu and Debian, the VLC package has no RTSP support: it is built without the live555 library, and fails with "Failed to setup RTSP session". Use one of these instead:

@@ -326,9 +326,10 @@ def meteor_settings(args):
 
 def day_settings(args):
     """Day profile: everything as in the night one, but in colour and with a short exposure.
-    In testing, the factory auto-exposure (exposure_mode = auto) gave a white frame after
-    an rkipc restart, while automatic gain always works (see --gain), so a manual 1/1000
-    exposure + automatic gain gives a normal day picture from sunshine to cloud."""
+    The factory auto-exposure (exposure_mode = auto) never goes below 1/100 s: rkipc only
+    offers 50/60 Hz anti-flicker, with no "off", and passes it to the AE. At 1/100 s with
+    minimum gain a sunlit sky saturates. Manual exposure keeps automatic gain (see --gain),
+    so a manual 1/1000 exposure + automatic gain gives a normal day picture."""
     day = {"exposure_time": args.day_exposure, "night_to_day": "day",
            "ircut_filter_action": "day"}
     if args.day_exposure == "auto":
@@ -723,7 +724,8 @@ def main():
                    help="meteor mode when the sun is below this angle, degrees (default -6)")
     p.add_argument("--day-exposure",
                    help="exposure time by day (default 1/1000; automatic gain sets the brightness) "
-                        "or auto - the factory auto-exposure. Remembered on the board")
+                        "or auto - the factory auto-exposure (white frame in sunshine: it cannot "
+                        "go below 1/100 s). Remembered on the board")
     p.add_argument("--daynight-off", action="store_true",
                    help="turn off day/night switching (camera stays in meteor mode)")
     p.add_argument("--sync-time", action="store_true",
