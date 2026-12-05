@@ -47,6 +47,10 @@ The original detection, with all frames combined into one picture:
 
 ![All frames combined](stack.jpg)
 
+**Video:** [meteor.mp4](meteor.mp4): the original clip, 4.7 s at 25 frames per second,
+from 1.5 s before the meteor to about 2 s after it. The meteor appears at 1.48 s, near
+the top of the picture, just above Polaris.
+
 ## How it was measured
 
 1. **Star calibration.** I averaged 20 s of live video (500 frames, 22:35:43–22:36:03 UTC,
@@ -174,4 +178,4 @@ is possible, so a sporadic (non-shower) meteor is just as likely.
 | `measured.jpg` | the track with catalogue stars marked |
 | `frames.jpg` | frame-by-frame crop of the track |
 | `stack.jpg` | all frames of the event combined by maximum |
-| `meteors/keep/meteor_20261205_222147_955Z.mp4` | the original clip (outside this folder; not in git) |
+| `meteor.mp4` | the original video clip |
