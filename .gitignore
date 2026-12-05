@@ -5,6 +5,7 @@ __pycache__/
 # Copies of the board's config files, made by luckfox_meteor_setup.py
 luckfox_backups/
 
-# Detector output and preview snapshots
+# Detector output, preview snapshots and regular pictures
 meteors/
 snapshot_*.png
+snapshots/

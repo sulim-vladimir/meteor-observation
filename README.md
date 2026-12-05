@@ -5,6 +5,7 @@ Two Python scripts that turn a **Luckfox Pico** board (Plus, Pro or Max) with an
 | Script | Runs on | What it does |
 |---|---|---|
 | `luckfox_meteor_setup.py` | your PC | Connects to the board over SSH and changes its camera settings for night-sky video: manual exposure, night mode, no date/time overlay, H.264 stream. It can also make the camera switch by itself between a normal day picture and meteor mode at night. |
+| `snapshots.py` | your PC | Saves a picture from the stream at a regular interval (once a minute by default), for example for a time-lapse. It can run alongside the detector. |
 | `meteor_detect.py` | your PC | Watches the board's RTSP video stream (or any camera, video file or folder of videos), detects meteors and saves an image, a short clip and a CSV row for each one. |
 
 Both scripts run on Windows 7 or later and on Linux, with Python 3.8 or later.
@@ -17,6 +18,7 @@ Both scripts run on Windows 7 or later and on Linux, with Python 3.8 or later.
 - [Day/night switching](#daynight-switching)
 - [Detecting meteors](#detecting-meteors-meteor_detectpy)
 - [Tuning the detector](#tuning-the-detector)
+- [Taking pictures regularly](#taking-pictures-regularly-snapshotspy)
 - [Troubleshooting](#troubleshooting)
 
 ## Requirements
@@ -256,6 +258,34 @@ Run with `-v` to see why events were rejected, and with `--show` to see which pi
 - **Faint meteors are missed:** try `--sigma 4 --min-bright 6`.
 - **Too many false detections:** raise `--sigma`, and use `--mask` to hide trees, lamps and anything that moves.
 - **Planes are detected as meteors:** lower `--max-duration` or raise `--min-speed`.
+
+## Taking pictures regularly (`snapshots.py`)
+
+`snapshots.py` saves a picture from the stream at a fixed interval. It uses the same packages as the detector and can run at the same time.
+
+```bash
+python snapshots.py                              # a picture once a minute
+python snapshots.py --interval 300               # every 5 minutes
+python snapshots.py --only night --stack 25      # night only; each picture averages 25 frames (1 s)
+python snapshots.py --label --keep-days 14       # time label on each picture; delete folders older than 14 days
+```
+
+Pictures are saved as `snapshots/YYYY-MM-DD/YYYYMMDD_HHMMSS.jpg`, named by the planned time in local time. The first picture is taken as soon as the script starts. After that, once a minute means on the minute, which keeps a time-lapse evenly spaced. For intervals of 30 s or more, the script connects for each picture, which takes about 5 seconds, so the PC isn't decoding video in between.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--interval` | `60` | Seconds between pictures |
+| `--only` | `all` | `day` saves only colour pictures (camera in day mode); `night` saves only black-and-white ones (meteor mode) |
+| `--start`, `--stop` | | Time window in `HH:MM` format |
+| `--stack` | `1` | Combine this many consecutive frames into one picture. `25` (1 s) gives much less noise at night. |
+| `--stack-mode` | `mean` | `mean` averages the frames (less noise); `max` keeps the brightest value, so meteors and satellites stay visible |
+| `--label` | | Write the capture date and time on the picture |
+| `--quality` | `92` | JPEG quality, 1–100 |
+| `--keep-days` | `0` | Delete folders older than this many days. `0` keeps everything. |
+| `--out` | `snapshots` | Folder for the pictures |
+| `--source` | `rtsp://192.168.0.106/live/0` | Stream address |
+
+At 1280×720, a picture is roughly 60–300 KB depending on the scene, so one a minute is about 85–430 MB a day. `--keep-days` stops the folder growing for ever.
 
 ## Troubleshooting
 
