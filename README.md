@@ -66,7 +66,7 @@ The board's video service, `rkipc`, ships with settings meant for a daytime secu
 - **Date/time overlay:** turned off, because the detector would see it as a change in the image.
 - **`rkipc`'s built-in time sync:** turned off. It queries a server in China every minute and sets the board's clock 8 hours fast. With day/night switching, the board's clock is kept correct by a proper NTP sync instead.
 - **Main stream:** H.264, 1280×720, 6 Mbit/s.
-- **Rotation:** the picture is turned 180° on the board, for a camera mounted upside down. Use `--rotate 0` to turn this off.
+- **Rotation (optional):** `--rotate 180` turns the picture 180° on the board, for a camera mounted upside down.
 - **Optional:** the board records video to its microSD card itself (`--record-sd`).
 
 > **Gain:** a bug in `rkipc` keeps gain on automatic, so the `--gain` option has no effect at the moment.
@@ -98,7 +98,7 @@ If the board has a different address or login, add `--host 192.168.1.50 --user r
 | `--spatial-nr` | `50` | Spatial noise reduction from 0 to 100. Higher values give less grain and a slightly softer image. |
 | `--temporal-nr` | `50` | Temporal noise reduction from 0 to 100. Higher values give less noise, but faint fast meteors get dimmer. |
 | `--gain` | `32` | Gain from 1 to 100. This has no effect at the moment (see the note above). |
-| `--rotate` | `180` | Rotate the picture on the board: `180` or `0`. The ISP does this, so it costs nothing. |
+| `--rotate` | `0` | Rotate the picture on the board: `0` or `180`. The ISP does this, so it costs nothing. |
 | `--record-sd` | off | The board records 5-minute MP4 files to `/mnt/sdcard` |
 | `--daynight` | | Turn on [day/night switching](#daynight-switching). The first time, `--lat` and `--lon` are also needed. |
 | `--lat`, `--lon` | | Your location in degrees. North and east are positive, and rounding to 0.1° is fine. |
@@ -319,4 +319,4 @@ On Ubuntu and Debian, the VLC package has no RTSP support: it is built without t
 On Windows, VLC does support RTSP. If it shows nothing there, a firewall is probably blocking UDP. Switch VLC to TCP: **Tools → Preferences → Show settings: All → Input / Codecs → Demuxers → RTP/RTSP → Use RTP over RTSP (TCP)**.
 
 **The image is upside down**
-The setup script already rotates the picture 180° on the board. If your camera is mounted the right way up, run the setup script with `--rotate 0`. Don't also use `meteor_detect.py --flip`, because that would rotate the picture back.
+Run the setup script with `--rotate 180` to turn the picture on the board, which costs nothing. Don't also use `meteor_detect.py --flip`, because that would rotate the picture back.

@@ -14,7 +14,7 @@ What it changes:
     detail in the noise);
   * the date/time overlay on the frame is turned off (it confuses the detector);
   * H.264, 1280x720, 6 Mbit/s (easy for an old PC, less noise per pixel);
-  * the picture is rotated 180° on the board (--rotate);
+  * optionally: the picture is rotated 180° on the board (--rotate 180);
   * optionally: the board records video to microSD by itself (--record-sd).
 
 Why the factory file is edited: at every boot the board copies
@@ -711,8 +711,8 @@ def main():
     p.add_argument("--temporal-nr", type=int, default=50,
                    help="temporal noise reduction 0..100 (50 = factory). Higher - less noise, "
                         "but faint fast meteors get dimmer")
-    p.add_argument("--rotate", type=int, default=180, choices=[0, 180],
-                   help="rotate the picture on the board, degrees (default 180 - camera upside down)")
+    p.add_argument("--rotate", type=int, default=0, choices=[0, 180],
+                   help="rotate the picture on the board, degrees (180 for a camera mounted upside down)")
     p.add_argument("--record-sd", action="store_true",
                    help="the board records video to microSD (/mnt/sdcard) itself, 5-minute files")
     p.add_argument("--daynight", action="store_true",
