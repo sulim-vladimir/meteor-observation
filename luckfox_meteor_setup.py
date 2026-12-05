@@ -12,7 +12,8 @@ What it changes:
   * sharpening and noise reduction at the factory 50% (adjustable: --sharpness,
     --spatial-nr, --temporal-nr; without noise reduction the encoder loses
     detail in the noise);
-  * the date/time overlay on the frame is turned off (it confuses the detector);
+  * the date and time in UTC are drawn on the video, bottom-left, optionally with a
+    station name: "UA0005 2026-12-05 16:59:25 UTC" (--station, --no-osd);
   * H.264, 1280x720, 6 Mbit/s (easy for an old PC, less noise per pixel);
   * optionally: the picture is rotated 180° on the board (--rotate 180);
   * optionally: the board records video to microSD by itself (--record-sd).
@@ -265,6 +266,53 @@ def ini_set(lines, section, key, value):
     return None
 
 
+# On-screen display: rkipc places text in a 704x480 "normalized" screen, whatever the
+# resolution, and its font is fixed-width (about 0.29 units per character per size unit).
+OSD_SIZE = 24
+OSD_X, OSD_Y, OSD_CHAR = 16, 450, 0.2875 * OSD_SIZE
+
+
+def osd_settings(args):
+    """Date and time (UTC: the board has no time zone) at bottom-left, like network stations:
+    "<station> YYYY-MM-DD HH:MM:SS UTC". The detector ignores this corner (see --no-osd-mask)."""
+    if not args.osd:
+        return [("osd.common", "enable_osd", "0"), ("osd.0", "enabled", "0"),
+                ("osd.1", "enabled", "0"), ("osd.2", "enabled", "0")]
+    x = OSD_X
+    s = [("osd.common", "enable_osd", "1"),
+         ("osd.common", "font_size", str(OSD_SIZE)),
+         ("osd.common", "font_color_mode", "customize"),
+         ("osd.common", "font_color", "ffffff"),
+         ("osd.0", "enabled", "1" if args.station else "0")]
+    if args.station:
+        s += [("osd.0", "display_text", args.station),
+              ("osd.0", "position_x", str(x)), ("osd.0", "position_y", str(OSD_Y))]
+        x += int(round((len(args.station) + 1) * OSD_CHAR))
+    s += [("osd.1", "enabled", "1"), ("osd.1", "date_style", "CHR-YYYY-MM-DD"),
+          ("osd.1", "time_style", "24hour"), ("osd.1", "display_week_enabled", "0"),
+          ("osd.1", "position_x", str(x)), ("osd.1", "position_y", str(OSD_Y))]
+    x += int(round(20 * OSD_CHAR))                  # "YYYY-MM-DD HH:MM:SS" + a space
+    s += [("osd.2", "type", "character"), ("osd.2", "enabled", "1"),
+          ("osd.2", "display_text", "UTC"),
+          ("osd.2", "position_x", str(x)), ("osd.2", "position_y", str(OSD_Y))]
+    return s
+
+
+def ini_get(text, section, key):
+    """Value of key in [section] of an ini text, or None."""
+    lines = text.replace("\r\n", "\n").split("\n")
+    inside = False
+    for line in lines:
+        st = line.strip()
+        if st.startswith("["):
+            inside = st == "[%s]" % section
+            continue
+        m = _KEY_RE.match(line)
+        if inside and m and m.group(2).strip() == key:
+            return re.match(r"^(.*?)(\s*;.*)?$", m.group(3)).group(1).strip()
+    return None
+
+
 def meteor_settings(args):
     """List of changes: (section, key, value)."""
     s = []
@@ -299,9 +347,6 @@ def meteor_settings(args):
         # rkipc's built-in NTP sets the clock from a Chinese server every minute,
         # 8 hours fast; the correct time is set by the day/night script (or --sync-time)
         ("network.ntp", "enable", "0"),
-        # the date/time overlay on the frame confuses the detector
-        ("osd.common", "enable_osd", "0"),
-        ("osd.1", "enabled", "0"),
         # main stream
         ("video.0", "src_frame_rate_num", str(args.fps)),
         ("video.0", "src_frame_rate_den", "1"),
@@ -314,6 +359,7 @@ def meteor_settings(args):
         ("video.0", "mid_rate", str(args.bitrate // 2)),
         ("video.0", "gop", str(args.fps * 2)),
     ]
+    s += osd_settings(args)
     if args.record_sd:
         s += [
             ("storage", "mount_path", "/mnt/sdcard"),
@@ -711,6 +757,11 @@ def main():
     p.add_argument("--temporal-nr", type=int, default=50,
                    help="temporal noise reduction 0..100 (50 = factory). Higher - less noise, "
                         "but faint fast meteors get dimmer")
+    p.add_argument("--station",
+                   help="station name shown before the date and time on the video, e.g. UA0005 "
+                        "(kept from the board's config if not given; --station \"\" removes it)")
+    p.add_argument("--no-osd", dest="osd", action="store_false",
+                   help="do not draw the date and time on the video")
     p.add_argument("--rotate", type=int, default=0, choices=[0, 180],
                    help="rotate the picture on the board, degrees (180 for a camera mounted upside down)")
     p.add_argument("--record-sd", action="store_true",
@@ -752,6 +803,8 @@ def main():
         p.error("--lat must be between -90 and 90, --lon between -180 and 180")
     if args.sun_angle is not None and not -18 <= args.sun_angle <= 0:
         p.error("--sun-angle must be between -18 and 0")
+    if args.station and (len(args.station) > 16 or not all(33 <= ord(c) < 127 for c in args.station)):
+        p.error("--station must be up to 16 Latin letters, digits or symbols, without spaces")
     if args.daynight and args.daynight_off:
         p.error("--daynight and --daynight-off cannot be used together")
 
@@ -819,6 +872,13 @@ def main():
         # start from the original if the script has been run before
         base_path = orig if board.exists(orig) else factory
         original = board.read(base_path)
+        if args.station is None:
+            # keep the station name already shown on the video
+            current_cfg = board.read(factory)
+            if ini_get(current_cfg, "osd.0", "enabled") == "1":
+                args.station = ini_get(current_cfg, "osd.0", "display_text") or ""
+            else:
+                args.station = ""
         night_text = build_ini(original, meteor_settings(args))
         day_text = build_ini(original, day_settings(args))
         # after boot the board uses the factory config; with day/night switching this

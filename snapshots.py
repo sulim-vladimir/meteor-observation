@@ -12,7 +12,9 @@ Examples:
   python snapshots.py --start 17:00 --stop 07:00   # only within these hours
   python snapshots.py --keep-days 14               # delete folders older than 14 days
 
-Pictures are saved as snapshots/YYYY-MM-DD/YYYYMMDD_HHMMSS.jpg (local time). The first
+The camera's own overlay already shows the date and time in UTC (bottom-left);
+--label adds the PC's capture time at the top-left. Pictures are saved as
+snapshots/YYYY-MM-DD/YYYYMMDD_HHMMSS.jpg (local time). The first
 picture is taken straight away; after that, shots are aligned to the interval:
 once a minute means on the minute (hh:mm:00).
 
@@ -30,9 +32,11 @@ import shutil
 import sys
 import time
 
-from meteor_detect import StreamReader, cv2, in_window, is_colour, log, np
+from meteor_detect import StreamReader, cv2, draw_label, in_window, is_colour, log, np, utc_label
 
 KEEP_OPEN_BELOW = 30            # seconds: shorter intervals keep the stream open
+CATCH_UP = 2.0                  # seconds to read through the buffered video after connecting
+CONNECT_LEAD = 8.0              # start connecting this early so the picture is taken on time
 
 
 class Camera(object):
@@ -44,23 +48,30 @@ class Camera(object):
         self.keep_open = keep_open
         self.reader = None
 
-    def grab(self, n):
-        """Returns a list of up to n consecutive fresh frames (empty if the stream is down)."""
+    def grab(self, n, not_before=0):
+        """Returns up to n consecutive fresh frames as (arrival time, frame) pairs, taken
+        no earlier than not_before (empty if the stream is down)."""
         if self.reader is None or not self.reader.is_alive():
             self.reader = StreamReader(self.source, flip=self.flip)
             if not self.reader.opened():
                 self.reader = None
                 return []
             self.reader.start()
-        else:
-            with self.reader.cond:
-                self.reader.queue.clear()       # drop frames that arrived since the last shot
+            # on connecting, FFmpeg first hands over ~5 s of buffered video; let the
+            # reader catch up with the live picture before taking frames
+            if self.reader.get(10) is None:
+                self.close()
+                return []
+            time.sleep(CATCH_UP)
+        sleep_until(not_before)
+        with self.reader.cond:
+            self.reader.queue.clear()           # drop older frames
         frames = []
         while len(frames) < n:
             item = self.reader.get(10)
             if item is None:
                 break
-            frames.append(item[1])
+            frames.append(item)
         if not self.keep_open or not frames:
             self.close()
         return frames
@@ -83,13 +94,6 @@ def combine(frames, mode):
     for f in frames:
         acc += f
     return np.clip(acc / len(frames) + 0.5, 0, 255).astype(np.uint8)
-
-
-def add_label(img, when):
-    text = when.strftime("%Y-%m-%d %H:%M:%S")
-    y = img.shape[0] - 12
-    cv2.putText(img, text, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 3, cv2.LINE_AA)
-    cv2.putText(img, text, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 1, cv2.LINE_AA)
 
 
 def cleanup(out_dir, keep_days):
@@ -129,7 +133,11 @@ def main():
                    help="mean: average (less noise), max: brightest value (keeps meteors and "
                         "satellites in the picture)")
     p.add_argument("--quality", type=int, default=92, help="JPEG quality 1..100 (default 92)")
-    p.add_argument("--label", action="store_true", help="write the date and time on the picture")
+    p.add_argument("--station", default="",
+                   help="station name written before the time with --label, e.g. UA0005")
+    p.add_argument("--label", action="store_true",
+                   help="write the capture date and time (UTC) at the top-left. Usually not needed: "
+                        "the camera already shows the time at the bottom-left")
     p.add_argument("--flip", action="store_true", help="rotate the picture 180° on the PC")
     p.add_argument("--keep-days", type=int, default=0,
                    help="delete folders older than this many days (default 0: keep everything)")
@@ -162,8 +170,10 @@ def main():
     next_t = time.time()                        # first picture straight away
     try:
         while True:
-            sleep_until(next_t)
-            slot = datetime.datetime.fromtimestamp(round(next_t))   # planned time, for the name
+            slot_t = next_t
+            # when connecting per picture, connect early so the frame is taken at slot_t
+            sleep_until(slot_t if cam.keep_open else slot_t - CONNECT_LEAD)
+            slot = datetime.datetime.fromtimestamp(round(slot_t))   # planned time, for the name
             next_t += args.interval
             if next_t < time.time() or next_t % args.interval:
                 # after the first picture, or if we fell behind: continue on the interval grid
@@ -180,13 +190,16 @@ def main():
                     skipped_state = "window"
                 continue
 
-            frames = cam.grab(args.stack)
-            when = datetime.datetime.now()
-            if not frames:
+            grabbed = cam.grab(args.stack, slot_t)
+            if not grabbed:
                 if skipped_state != "stream":
                     log("No picture: the stream is not available. Retrying at each shot.")
                     skipped_state = "stream"
                 continue
+            when = grabbed[0][0]                    # arrival time of the first frame
+            if slot_t % args.interval:              # the first picture: name it by when it was taken
+                slot = datetime.datetime.fromtimestamp(round(when))
+            frames = [f for _, f in grabbed]
 
             mode = "day" if is_colour(frames[0]) else "night"
             if args.only != "all" and mode != args.only:
@@ -201,7 +214,7 @@ def main():
 
             img = combine(frames, args.stack_mode)
             if args.label:
-                add_label(img, when)
+                draw_label(img, utc_label(when, args.station))
             # named by the planned time (:00, :05, ...); the label shows the real capture time
             folder = os.path.join(out_dir, slot.strftime("%Y-%m-%d"))
             if not os.path.isdir(folder):

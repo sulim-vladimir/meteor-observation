@@ -4,7 +4,7 @@ Two Python scripts that turn a **Luckfox Pico** board (Plus, Pro or Max) with an
 
 | Script | Runs on | What it does |
 |---|---|---|
-| `luckfox_meteor_setup.py` | your PC | Connects to the board over SSH and changes its camera settings for night-sky video: manual exposure, night mode, no date/time overlay, H.264 stream. It can also make the camera switch by itself between a normal day picture and meteor mode at night. |
+| `luckfox_meteor_setup.py` | your PC | Connects to the board over SSH and changes its camera settings for night-sky video: manual exposure, night mode, the date and time in UTC on the video, H.264 stream. It can also make the camera switch by itself between a normal day picture and meteor mode at night. |
 | `snapshots.py` | your PC | Saves a picture from the stream at a regular interval (once a minute by default), for example for a time-lapse. It can run alongside the detector. |
 | `meteor_detect.py` | your PC | Watches the board's RTSP video stream (or any camera, video file or folder of videos), detects meteors and saves an image, a short clip and a CSV row for each one. |
 
@@ -63,7 +63,7 @@ The board's video service, `rkipc`, ships with settings meant for a daytime secu
 - **Night mode:** black-and-white image, with the IR-cut filter moved out of the way if the camera has one.
 - **HDR, WDR, highlight compensation and dehaze:** all turned off.
 - **Sharpness and noise reduction:** left at the factory level of 50%. You can change them with options.
-- **Date/time overlay:** turned off, because the detector would see it as a change in the image.
+- **Date and time on the video:** in UTC, small white text at the bottom-left, optionally after a station name, for example `UA0005 2026-12-05  17:01:43 UTC`. The board has no time zone set, so its clock shows UTC. The detector ignores that corner, because the digits change every second.
 - **`rkipc`'s built-in time sync:** turned off. It queries a server in China every minute and sets the board's clock 8 hours fast. With day/night switching, the board's clock is kept correct by a proper NTP sync instead.
 - **Main stream:** H.264, 1280×720, 6 Mbit/s.
 - **Rotation (optional):** `--rotate 180` turns the picture 180° on the board, for a camera mounted upside down.
@@ -98,6 +98,8 @@ If the board has a different address or login, add `--host 192.168.1.50 --user r
 | `--spatial-nr` | `50` | Spatial noise reduction from 0 to 100. Higher values give less grain and a slightly softer image. |
 | `--temporal-nr` | `50` | Temporal noise reduction from 0 to 100. Higher values give less noise, but faint fast meteors get dimmer. |
 | `--gain` | `32` | Gain from 1 to 100. This has no effect at the moment (see the note above). |
+| `--station` | | Station name shown before the date and time on the video, up to 16 characters without spaces, for example `UA0005`. Later runs keep it; `--station ""` removes it. |
+| `--no-osd` | | Don't draw the date and time on the video |
 | `--rotate` | `0` | Rotate the picture on the board: `0` or `180`. The ISP does this, so it costs nothing. |
 | `--record-sd` | off | The board records 5-minute MP4 files to `/mnt/sdcard` |
 | `--daynight` | | Turn on [day/night switching](#daynight-switching). The first time, `--lat` and `--lon` are also needed. |
@@ -215,8 +217,8 @@ Everything is saved to the `--out` folder, which is `meteors/` by default. Each 
 | File | Contents |
 |---|---|
 | `*_stack.jpg` | All frames of the event combined, keeping the brightest value of each pixel |
-| `*_mark.jpg` | The same image with the start (green circle) and end (red circle) of the track marked, plus the time and duration |
-| `*.mp4` (or `*.avi`) | A clip from 1.5 s before the meteor to 1 s after it |
+| `*_mark.jpg` | The same image with the start (green circle) and end (red circle) of the track marked, plus the UTC time and duration in the top-left corner |
+| `*.mp4` (or `*.avi`) | A clip from 1.5 s before the meteor to 1 s after it. The date and time come from the camera's overlay. |
 | `meteors.csv` | One row per meteor: UTC and local time, duration, number of frames, track length and speed in pixels, start and end coordinates, file names and source |
 
 ### General options
@@ -233,6 +235,8 @@ Everything is saved to the `--out` folder, which is `meteors/` by default. Each 
 | `--fps` | `25` | Frame rate to use if the source does not report one |
 | `--proc-width` | `960` | The frame is scaled down to this width for analysis |
 | `--pre`, `--post` | `1.5`, `1.0` | Seconds of clip to keep before and after the meteor |
+| `--station` | | Station name written before the UTC time on the `_mark.jpg` images, for example `UA0005` |
+| `--no-osd-mask` | | Also analyse the bottom-left corner. By default it's ignored, because the camera draws the date and time there. |
 | `--no-day-pause` | | Analyse colour frames too. By default, a colour picture means the camera is in day mode and the detector waits. |
 | `-v`, `--verbose` | | Print why each rejected event was rejected |
 
@@ -267,10 +271,10 @@ Run with `-v` to see why events were rejected, and with `--show` to see which pi
 python snapshots.py                              # a picture once a minute
 python snapshots.py --interval 300               # every 5 minutes
 python snapshots.py --only night --stack 25      # night only; each picture averages 25 frames (1 s)
-python snapshots.py --label --keep-days 14       # time label on each picture; delete folders older than 14 days
+python snapshots.py --keep-days 14               # delete folders older than 14 days
 ```
 
-Pictures are saved as `snapshots/YYYY-MM-DD/YYYYMMDD_HHMMSS.jpg`, named by the planned time in local time. The first picture is taken as soon as the script starts. After that, once a minute means on the minute, which keeps a time-lapse evenly spaced. For intervals of 30 s or more, the script connects for each picture, which takes about 5 seconds, so the PC isn't decoding video in between.
+The pictures show the camera's own date and time overlay. Pictures are saved as `snapshots/YYYY-MM-DD/YYYYMMDD_HHMMSS.jpg`, named by the planned time in local time. The first picture is taken as soon as the script starts, and is named by when it was taken. After that, once a minute means on the minute, which keeps a time-lapse evenly spaced. For intervals of 30 s or more, the script connects for each picture, so the PC isn't decoding video in between. Connecting and catching up with the live picture takes about 7 seconds, so it starts 8 seconds early and takes the picture at the planned time.
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -279,7 +283,8 @@ Pictures are saved as `snapshots/YYYY-MM-DD/YYYYMMDD_HHMMSS.jpg`, named by the p
 | `--start`, `--stop` | | Time window in `HH:MM` format |
 | `--stack` | `1` | Combine this many consecutive frames into one picture. `25` (1 s) gives much less noise at night. |
 | `--stack-mode` | `mean` | `mean` averages the frames (less noise); `max` keeps the brightest value, so meteors and satellites stay visible |
-| `--label` | | Write the capture date and time on the picture |
+| `--label` | | Also write the PC's capture time (UTC) at the top-left. Usually not needed, because the camera already shows the time. |
+| `--station` | | Station name written before the time with `--label` |
 | `--quality` | `92` | JPEG quality, 1–100 |
 | `--keep-days` | `0` | Delete folders older than this many days. `0` keeps everything. |
 | `--out` | `snapshots` | Folder for the pictures |

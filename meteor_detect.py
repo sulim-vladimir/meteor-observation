@@ -24,7 +24,8 @@ for night. For colour cameras, turn this off with --no-day-pause.
 
 For each meteor it saves: *_stack.jpg (all frames of the event combined by
 maximum), *_mark.jpg (the same with the track marked), *.mp4 (a clip with some
-margin before and after) and a row in meteors.csv.
+margin before and after) and a row in meteors.csv. The date and time on the video
+come from the camera's own overlay (luckfox_meteor_setup.py --station / --no-osd).
 """
 
 from __future__ import print_function
@@ -57,6 +58,21 @@ VIDEO_EXT = (".mp4", ".avi", ".mkv", ".mov", ".ts", ".flv", ".h264", ".h265")
 def log(msg):
     print("[%s] %s" % (datetime.datetime.now().strftime("%H:%M:%S"), msg))
     sys.stdout.flush()
+
+
+def utc_label(ts, station=""):
+    """Label text like on network station videos: "UA0005 2025-12-13 01:06:19 UTC"."""
+    text = datetime.datetime.utcfromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S UTC")
+    return (station + " " + text) if station else text
+
+
+def draw_label(img, text):
+    """White text with a dark outline in the top-left corner, sized to the picture
+    (the bottom-left corner holds the camera's own date/time overlay)."""
+    scale = max(0.4, img.shape[1] / 1280.0 * 0.7)
+    org = (10, int(round(40 * scale)))
+    cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), 3, cv2.LINE_AA)
+    cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale, (255, 255, 255), 1, cv2.LINE_AA)
 
 
 def is_colour(frame):
@@ -168,6 +184,11 @@ class MeteorDetector(object):
                 raise IOError("Could not open the mask " + args.mask)
             m = cv2.resize(m, (self.pw, self.ph), interpolation=cv2.INTER_NEAREST)
             self.mask = (m > 127).astype(np.uint8)
+        if args.osd_mask:
+            # the camera's date/time overlay (bottom-left) changes every second: ignore it
+            if self.mask is None:
+                self.mask = np.ones((self.ph, self.pw), np.uint8)
+            self.mask[int(self.ph * 0.90):, :int(self.pw * 0.45)] = 0
 
         self.pre = int(args.pre * fps)
         self.post = int(args.post * fps)
@@ -348,10 +369,8 @@ class MeteorDetector(object):
         p1 = tuple(int(v) for v in ev["p1"])
         cv2.circle(mark, p0, 12, (0, 255, 0), 1)
         cv2.circle(mark, p1, 12, (0, 0, 255), 1)
-        label = "%s UTC  %.2f s" % (dt.strftime("%Y-%m-%d %H:%M:%S"),
-                                    (ev["last"] - ev["start"] + 1) / float(self.fps))
-        cv2.putText(mark, label, (10, mark.shape[0] - 12), cv2.FONT_HERSHEY_SIMPLEX,
-                    0.7, (0, 255, 255), 1, cv2.LINE_AA)
+        draw_label(mark, "%s  %.2f s" % (utc_label(ts0, self.a.station),
+                                        (ev["last"] - ev["start"] + 1) / float(self.fps)))
         cv2.imwrite(path + "_mark.jpg", mark, [cv2.IMWRITE_JPEG_QUALITY, 90])
 
         clip = write_clip(path, frames, self.fps)
@@ -635,9 +654,14 @@ def main():
     p.add_argument("--bg-alpha", type=float, default=0.02, help="how fast the background adapts")
     p.add_argument("--pre", type=float, default=1.5, help="seconds of clip before the meteor")
     p.add_argument("--post", type=float, default=1.0, help="seconds of clip after the meteor")
+    p.add_argument("--station", default="",
+                   help="station name written before the UTC time on the *_mark.jpg images, e.g. UA0005")
     p.add_argument("--no-day-pause", dest="day_pause", action="store_false",
                    help="analyse colour frames too (by default a colour picture means the camera "
                         "is in day mode and the detector waits for night; turn off for colour cameras)")
+    p.add_argument("--no-osd-mask", dest="osd_mask", action="store_false",
+                   help="also analyse the bottom-left corner (by default it is ignored, because the "
+                        "camera draws the date and time there)")
     p.add_argument("-v", "--verbose", action="store_true", help="print why events were rejected")
     args = p.parse_args()
 
