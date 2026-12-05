@@ -1,0 +1,292 @@
+# Meteor camera on Luckfox Pico
+
+Two Python scripts that turn a **Luckfox Pico** board (Plus, Pro or Max) with an **SC3336** camera into a meteor camera:
+
+| Script | Runs on | What it does |
+|---|---|---|
+| `luckfox_meteor_setup.py` | your PC | Connects to the board over SSH and changes its camera settings for night-sky video: manual exposure, night mode, no date/time overlay, H.264 stream. It can also make the camera switch by itself between a normal day picture and meteor mode at night. |
+| `meteor_detect.py` | your PC | Watches the board's RTSP video stream (or any camera, video file or folder of videos), detects meteors and saves an image, a short clip and a CSV row for each one. |
+
+Both scripts run on Windows 7 or later and on Linux, with Python 3.8 or later.
+
+## Contents
+
+- [Requirements](#requirements)
+- [Quick start](#quick-start)
+- [Setting up the camera](#setting-up-the-camera-luckfox_meteor_setuppy)
+- [Day/night switching](#daynight-switching)
+- [Detecting meteors](#detecting-meteors-meteor_detectpy)
+- [Tuning the detector](#tuning-the-detector)
+- [Troubleshooting](#troubleshooting)
+
+## Requirements
+
+**Hardware:** a Luckfox Pico Plus, Pro or Max with an SC3336 camera, connected to your local network. The board's default address is `192.168.0.106`, with login `root` and password `luckfox`.
+
+**Python packages:** the versions below are the last ones that still work on Windows 7 with Python 3.8. On a newer system, you can install the current versions without the version numbers.
+
+```bash
+# for luckfox_meteor_setup.py
+pip install paramiko==2.12.0 cryptography==3.3.2 bcrypt==3.2.2 pynacl==1.5.0
+
+# for meteor_detect.py
+pip install numpy==1.24.4 opencv-python==4.5.5.64
+```
+
+## Quick start
+
+```bash
+# 1. Set up the camera: a normal picture by day, meteor mode at night.
+#    Use your own latitude and longitude (north and east are positive).
+python luckfox_meteor_setup.py --daynight --lat 50.45 --lon 30.52
+
+# 2. Check the picture and set the focus
+python meteor_detect.py --preview
+
+# 3. Leave the detector running: it pauses by day and works at night
+python meteor_detect.py
+```
+
+If you want the camera in meteor mode around the clock, leave out `--daynight` and its location in step 1.
+
+Meteors are saved to the `meteors/` folder.
+
+## Setting up the camera (`luckfox_meteor_setup.py`)
+
+The board's video service, `rkipc`, ships with settings meant for a daytime security camera. This script connects over SSH, edits the `rkipc` config file and restarts the service.
+
+### What it changes
+
+- **Exposure:** set to manual, 1/25 s at 25 frames per second.
+- **Night mode:** black-and-white image, with the IR-cut filter moved out of the way if the camera has one.
+- **HDR, WDR, highlight compensation and dehaze:** all turned off.
+- **Sharpness and noise reduction:** left at the factory level of 50%. You can change them with options.
+- **Date/time overlay:** turned off, because the detector would see it as a change in the image.
+- **`rkipc`'s built-in time sync:** turned off. It queries a server in China every minute and sets the board's clock 8 hours fast. With day/night switching, the board's clock is kept correct by a proper NTP sync instead.
+- **Main stream:** H.264, 1280×720, 6 Mbit/s.
+- **Rotation:** the picture is turned 180° on the board, for a camera mounted upside down. Use `--rotate 0` to turn this off.
+- **Optional:** the board records video to its microSD card itself (`--record-sd`).
+
+> **Gain:** a bug in `rkipc` keeps gain on automatic, so the `--gain` option has no effect at the moment.
+
+### Usage
+
+```bash
+python luckfox_meteor_setup.py                    # show the changes, ask, then apply them
+python luckfox_meteor_setup.py --dry-run          # only show the changes
+python luckfox_meteor_setup.py -y                 # apply without asking
+python luckfox_meteor_setup.py --reboot           # apply, then reboot the board instead of restarting rkipc
+python luckfox_meteor_setup.py --status           # show rkipc status, its log, memory and dmesg
+python luckfox_meteor_setup.py --restore          # put the factory settings back
+python luckfox_meteor_setup.py --restore --reboot # same, then reboot the board
+```
+
+If the board has a different address or login, add `--host 192.168.1.50 --user root --password luckfox`.
+
+### Options
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--host`, `--user`, `--password`, `--port` | `192.168.0.106`, `root`, `luckfox`, `22` | SSH connection to the board |
+| `--fps` | `25` | Frames per second, from 1 to 30 |
+| `--exposure` | `1/25` | Exposure time. It must not be longer than 1/fps. |
+| `--resolution` | `1280x720` | Choose `2304x1296`, `1920x1080` or `1280x720`. Lower resolutions are easier on an old PC and have less noise per pixel. |
+| `--bitrate` | `6144` | Maximum bitrate in kbit/s. 6144 is the highest `rkipc` allows. |
+| `--sharpness` | `50` | Sharpening from 0 to 100. 0 turns it off. |
+| `--spatial-nr` | `50` | Spatial noise reduction from 0 to 100. Higher values give less grain and a slightly softer image. |
+| `--temporal-nr` | `50` | Temporal noise reduction from 0 to 100. Higher values give less noise, but faint fast meteors get dimmer. |
+| `--gain` | `32` | Gain from 1 to 100. This has no effect at the moment (see the note above). |
+| `--rotate` | `180` | Rotate the picture on the board: `180` or `0`. The ISP does this, so it costs nothing. |
+| `--record-sd` | off | The board records 5-minute MP4 files to `/mnt/sdcard` |
+| `--daynight` | | Turn on [day/night switching](#daynight-switching). The first time, `--lat` and `--lon` are also needed. |
+| `--lat`, `--lon` | | Your location in degrees. North and east are positive, and rounding to 0.1° is fine. |
+| `--sun-angle` | `-6` | Meteor mode starts when the sun is this many degrees below the horizon. -6 is the end of civil twilight; -12 waits for a darker sky. |
+| `--day-exposure` | `1/1000` | Exposure time in day mode, with automatic gain setting the brightness, or `auto` for the factory auto-exposure. The board remembers the choice, so later runs keep it. |
+| `--daynight-off` | | Remove day/night switching, so the camera stays in meteor mode |
+| `--sync-time` | | Set the board's clock from the PC. Use this if the board has no internet. |
+| `--factory-ini` | auto | Path to the factory config on the board, if it cannot be found automatically |
+| `--dry-run` | | Show the changes without applying them |
+| `-y`, `--yes` | | Apply without asking for confirmation |
+| `--reboot` | | Reboot the board instead of restarting `rkipc` |
+| `--status` | | Print diagnostic information and exit |
+| `--restore` | | Put back the factory config |
+
+### Why the factory file is edited and how the backups work
+
+At every boot, the board copies its factory config (`/oem/usr/share/rkipc-*.ini`) over `/userdata/rkipc.ini`. For the new settings to survive a reboot, the script edits the factory file itself. To make this safe:
+
+- Before the first change, it makes a backup on the board, next to the original: `<factory file>.orig`. Later runs always start again from this original, so running the script more than once is safe.
+- Before every change, it saves copies of both config files to `luckfox_backups/` next to the script on your PC.
+- `--restore` copies the `.orig` backup back into place.
+
+If the board's file system is read-only, the script writes only `/userdata/rkipc.ini`. In that case the settings last until the next reboot.
+
+When it finishes, the script prints the stream addresses:
+
+- Main stream: `rtsp://<host>/live/0`
+- Small stream: `rtsp://<host>/live/1`
+
+## Day/night switching
+
+In meteor mode, a fixed 1/25 s exposure gives a white frame in daylight. With `--daynight`, the camera instead streams a normal colour picture by day and switches itself to meteor mode once the sun is 6° below the horizon:
+
+```bash
+python luckfox_meteor_setup.py --daynight --lat 50.45 --lon 30.52   # turn on (use your own location)
+python luckfox_meteor_setup.py --status                             # current mode, clock and switching log
+python luckfox_meteor_setup.py --daynight-off                       # turn off: meteor mode around the clock
+```
+
+The setup script prints the upcoming switch times so you can check them. To change other settings later (such as `--sharpness`), run the script again with the new options. It keeps the location and updates both the day and night settings.
+
+### How it works
+
+- **The PC works out the schedule.** The setup script calculates the sun's position for your location and saves every switch time for the next 3 years. Run the setup script again before the schedule runs out; the board stays in day mode once it has.
+- **The board only compares times.** A small shell script on the board checks the schedule once a minute. When it is time to switch, it restarts `rkipc` with the day or night settings, which interrupts the video for about 5 seconds. This avoids running Python on the board, because the Luckfox Pico Plus has only about 9 MB of free memory.
+- **The board's clock comes from the internet.** The board has no battery-backed clock, so after each boot the script sets the time over NTP and resyncs every 6 hours. It stops the board's own `ntpd` service for this, because that service holds the NTP port. Until the first sync, it doesn't switch, and the camera stays in day mode, which is how it boots. If the board has no internet access, run `python luckfox_meteor_setup.py --sync-time` after each boot to set its clock from your PC.
+- **Day mode has its own exposure setting.** `--day-exposure auto` uses the factory auto-exposure. A fixed time such as `1/1000` uses manual exposure, with automatic gain setting the brightness; this is a fallback if auto-exposure gives a white frame. The board remembers the choice, so later runs of the setup script keep it.
+
+### Files on the board
+
+| Path | Contents |
+|---|---|
+| `/etc/init.d/S98meteorcam` | Starts the switching script at boot |
+| `/oem/meteorcam/meteorcam.sh` | The switching script. `meteorcam.sh switch day` or `switch night` switches by hand; the schedule takes over again within a minute. |
+| `/oem/meteorcam/day.ini`, `night.ini` | The full `rkipc` settings for each mode |
+| `/oem/meteorcam/schedule.txt` | Switch times: a Unix time and a mode on each line |
+| `/tmp/meteorcam.log` | Switching log, shown by `--status` |
+
+`--restore` and `--daynight-off` remove all of these files.
+
+## Detecting meteors (`meteor_detect.py`)
+
+### How it works
+
+1. For every pixel, the script keeps track of the background brightness and the noise level.
+2. Pixels that suddenly become brighter than the background are grouped into an "event".
+3. An event counts as a meteor if the bright spot:
+   - moves along a straight line,
+   - moves fast enough,
+   - and lasts between 3 frames and a few seconds.
+
+Planes and satellites are slower and last longer, and twinkling stars do not move in a straight line, so these are rejected. If a large part of the frame changes at once (clouds, car headlights, a flash), the frame is ignored.
+
+**Day pause:** meteor mode gives a black-and-white picture and day mode gives a colour one. When the picture is in colour, the detector stops analysing it. On a live stream it disconnects and checks again every minute; in video files it skips the colour frames. For a camera that is in colour at night, turn this off with `--no-day-pause`.
+
+### Modes
+
+**Preview: point the camera and set the focus**
+
+```bash
+python meteor_detect.py --preview
+```
+
+This opens a window showing the image size, the codec, the display frame rate, the brightness, a **sharpness** value for the centre of the frame and the camera mode (`DAY` or `NIGHT`). Turn the lens until the sharpness value is as high as you can get it. Keys:
+
+- `z`: switch between the full frame and the centre at 1:1 scale
+- `s`: save a snapshot (`snapshot_YYYYMMDD_HHMMSS.png`)
+- `q` or `Esc`: quit
+
+**Live: watch the stream**
+
+```bash
+python meteor_detect.py                                  # default stream rtsp://192.168.0.106/live/0
+python meteor_detect.py --start 17:00 --stop 07:00       # only at night; the window can cross midnight
+python meteor_detect.py --source rtsp://192.168.1.50/live/0
+python meteor_detect.py --show                           # also show a window with detected pixels in red
+```
+
+The script reconnects on its own if the stream drops, for example when the camera switches between day and night mode. Every 10 minutes it prints how many meteors it has found so far. Press `Ctrl+C` to stop.
+
+**Files: check recorded video**
+
+```bash
+python meteor_detect.py --source D:\video          # every video in a folder, including subfolders
+python meteor_detect.py --source night.mp4         # a single file
+```
+
+Supported formats are `.mp4`, `.avi`, `.mkv`, `.mov`, `.ts`, `.flv`, `.h264` and `.h265`. Use this with recordings from the board's microSD card (`--record-sd`). Each file's time is worked out from its last-modified time minus its length, so the times are only as accurate as the file dates.
+
+### Output
+
+Everything is saved to the `--out` folder, which is `meteors/` by default. Each meteor gets files named by its **UTC** start time, for example `meteor_20261205_213004_517Z`:
+
+| File | Contents |
+|---|---|
+| `*_stack.jpg` | All frames of the event combined, keeping the brightest value of each pixel |
+| `*_mark.jpg` | The same image with the start (green circle) and end (red circle) of the track marked, plus the time and duration |
+| `*.mp4` (or `*.avi`) | A clip from 1.5 s before the meteor to 1 s after it |
+| `meteors.csv` | One row per meteor: UTC and local time, duration, number of frames, track length and speed in pixels, start and end coordinates, file names and source |
+
+### General options
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--source` | `rtsp://192.168.0.106/live/0` | An RTSP address, a video file or a folder |
+| `--out` | `meteors` | Folder for the results |
+| `--preview` | | Only show the picture |
+| `--show` | | Show detected pixels in a window while running |
+| `--flip` | | Rotate the frame 180°, for a camera mounted upside down |
+| `--start`, `--stop` | | Observing window in `HH:MM` format. Both must be given. |
+| `--mask` | | A black-and-white PNG: white areas are analysed, black areas are ignored. Use it to hide trees, street lights or buildings. Any size works, because it is scaled to fit the frame. |
+| `--fps` | `25` | Frame rate to use if the source does not report one |
+| `--proc-width` | `960` | The frame is scaled down to this width for analysis |
+| `--pre`, `--post` | `1.5`, `1.0` | Seconds of clip to keep before and after the meteor |
+| `--no-day-pause` | | Analyse colour frames too. By default, a colour picture means the camera is in day mode and the detector waits. |
+| `-v`, `--verbose` | | Print why each rejected event was rejected |
+
+## Tuning the detector
+
+Run with `-v` to see why events were rejected, and with `--show` to see which pixels trigger. The length and speed limits are set for an analysis width of 960 and scale with `--proc-width`.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--sigma` | `5.0` | How far above the noise level a pixel must rise to count. Lower values are more sensitive but give more false alarms. |
+| `--min-bright` | `10` | The smallest brightness rise above the background, on the 0–255 scale |
+| `--min-area` | `2` | The smallest spot size, in pixels |
+| `--min-pixels` | `4` | The smallest number of bright pixels in a frame |
+| `--max-fraction` | `0.02` | If more than this share of the frame changes, the frame is ignored (clouds, headlights) |
+| `--min-frames` | `3` | The shortest event, in frames |
+| `--max-duration` | `4.0` | The longest event, in seconds |
+| `--min-length` | `15` | The shortest track, in pixels |
+| `--min-speed` | `1.5` | The lowest speed, in pixels per frame |
+| `--bg-alpha` | `0.02` | How fast the background model adapts |
+
+**Common adjustments**
+
+- **Faint meteors are missed:** try `--sigma 4 --min-bright 6`.
+- **Too many false detections:** raise `--sigma`, and use `--mask` to hide trees, lamps and anything that moves.
+- **Planes are detected as meteors:** lower `--max-duration` or raise `--min-speed`.
+
+## Troubleshooting
+
+**The setup script cannot connect**
+Check the address with `ping 192.168.0.106`, and check the login and password. Find the board's actual IP in your router's list of connected devices.
+
+**"/userdata/rkipc.ini not found"**
+The camera was not recognised. Check the camera ribbon cable (the metal contacts must face the way the Luckfox instructions show) and reboot the board.
+
+**`rkipc` does not start after setup**
+Run `python luckfox_meteor_setup.py --reboot`. If there is still no picture after that, go back to the factory settings with `python luckfox_meteor_setup.py --restore --reboot`. To look at the logs, use `--status`.
+
+**The preview cannot open the stream**
+Make sure `rkipc` is running (`--status`), then wait about 40 seconds after a reboot before connecting.
+
+**"Frames dropped (the computer cannot keep up)"**
+Use `--proc-width 640`, or switch to the small stream with `--source rtsp://192.168.0.106/live/1`.
+
+**Day/night switching doesn't switch**
+Run `--status`. If it shows "synced: no" and the log says NTP is unavailable, the board can't reach the internet. Run `python luckfox_meteor_setup.py --sync-time` to set its clock from your PC.
+
+**The day picture is too dark or too bright**
+Switch between `--daynight --day-exposure auto` and a fixed time. With a fixed time, try `1/500` for a brighter picture or `1/2000` for a darker one.
+
+**VLC can't open the stream**
+On Ubuntu and Debian, the VLC package has no RTSP support: it is built without the live555 library, and fails with "Failed to setup RTSP session". Use one of these instead:
+- `python meteor_detect.py --preview`
+- the Snap version of VLC, which includes RTSP: `sudo snap install vlc`, then run `/snap/bin/vlc rtsp://192.168.0.106/live/0`
+- mpv: `sudo apt install mpv`, then run `mpv --rtsp-transport=tcp rtsp://192.168.0.106/live/0`
+
+On Windows, VLC does support RTSP. If it shows nothing there, a firewall is probably blocking UDP. Switch VLC to TCP: **Tools → Preferences → Show settings: All → Input / Codecs → Demuxers → RTP/RTSP → Use RTP over RTSP (TCP)**.
+
+**The image is upside down**
+The setup script already rotates the picture 180° on the board. If your camera is mounted the right way up, run the setup script with `--rotate 0`. Don't also use `meteor_detect.py --flip`, because that would rotate the picture back.

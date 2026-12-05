@@ -1,0 +1,10 @@
+# Python
+__pycache__/
+*.pyc
+
+# Copies of the board's config files, made by luckfox_meteor_setup.py
+luckfox_backups/
+
+# Detector output and preview snapshots
+meteors/
+snapshot_*.png

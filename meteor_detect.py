@@ -1,26 +1,30 @@
 # -*- coding: utf-8 -*-
 """
-Детектор метеорів для відеопотоку з Luckfox Pico (або будь-якої камери / відеофайлів).
+Meteor detector for the video stream from a Luckfox Pico (or any camera / video files).
 
-Працює на комп'ютері (Windows 7+ / Linux), Python 3.8+.
-Встановлення на Windows 7:
+Runs on the PC (Windows 7+ / Linux), Python 3.8+.
+Installing on Windows 7:
   pip install numpy==1.24.4 opencv-python==4.5.5.64
 
-Приклади:
-  python meteor_detect.py --preview                     # подивитися картинку, навести фокус
-  python meteor_detect.py                               # стежити за небом (rtsp://192.168.0.106/live/0)
-  python meteor_detect.py --start 17:00 --stop 07:00    # лише вночі
-  python meteor_detect.py --source D:\\video            # перевірити записані файли (напр. з microSD)
+Examples:
+  python meteor_detect.py --preview                     # look at the picture, set the focus
+  python meteor_detect.py                               # watch the sky (rtsp://192.168.0.106/live/0)
+  python meteor_detect.py --start 17:00 --stop 07:00    # only at night
+  python meteor_detect.py --source D:\\video            # check recorded files (e.g. from microSD)
 
-Як працює: для кожного пікселя рахується фон і рівень шуму. Пікселі, що різко
-стали яскравішими за фон, групуються в "подію". Подію визнано метеором, якщо
-яскрава точка рухається по прямій, досить швидко і світиться від 3 кадрів
-до кількох секунд (літаки й супутники довші та повільніші, мерехтіння зірок
-не дає руху по прямій).
+How it works: for every pixel, the background and noise level are tracked. Pixels
+that suddenly become brighter than the background are grouped into an "event". An
+event counts as a meteor if the bright spot moves in a straight line, fast enough,
+and lasts from 3 frames to a few seconds (planes and satellites last longer and
+are slower, and twinkling stars do not move in a straight line).
 
-На кожен метеор зберігаються: *_stack.jpg (усі кадри події, складені за
-максимумом), *_mark.jpg (те саме з позначеним треком), *.mp4 (кліп із запасом
-до і після) і рядок у meteors.csv.
+A colour picture means the camera is in day mode (see --daynight in
+luckfox_meteor_setup.py): the detector then does not analyse frames and waits
+for night. For colour cameras, turn this off with --no-day-pause.
+
+For each meteor it saves: *_stack.jpg (all frames of the event combined by
+maximum), *_mark.jpg (the same with the track marked), *.mp4 (a clip with some
+margin before and after) and a row in meteors.csv.
 """
 
 from __future__ import print_function
@@ -35,14 +39,14 @@ import sys
 import threading
 import time
 
-# RTSP через TCP - менше зламаних кадрів, ніж через UDP
+# RTSP over TCP - fewer broken frames than over UDP
 os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
 
 try:
     import numpy as np
     import cv2
 except ImportError:
-    print("Потрібні numpy та OpenCV. Встановіть:\n"
+    print("numpy and OpenCV are required. Install them with:\n"
           "  pip install numpy==1.24.4 opencv-python==4.5.5.64")
     sys.exit(1)
 
@@ -55,12 +59,28 @@ def log(msg):
     sys.stdout.flush()
 
 
+def is_colour(frame):
+    """The camera's meteor (night) mode gives a black-and-white picture, day mode a colour one.
+    We look at how much the colour varies across the frame: in a b/w frame the channel
+    differences are the same everywhere (0, or a constant offset after re-encoding, e.g.
+    MJPEG gives ~4), while in a colour frame they vary (buildings, trees, sky). A strong
+    uniform tint (blue sky filling the frame) also counts as colour."""
+    if frame.ndim == 2:
+        return False
+    s = frame[::8, ::8].astype(np.int16)
+    c1 = s[..., 0] - s[..., 1]
+    c2 = s[..., 2] - s[..., 1]
+    m1, m2 = float(np.median(c1)), float(np.median(c2))
+    spread = float((np.abs(c1 - m1) + np.abs(c2 - m2)).mean())
+    return spread > 0.5 or abs(m1) + abs(m2) > 12
+
+
 # --------------------------------------------------------------------------
-# Джерела кадрів
+# Frame sources
 # --------------------------------------------------------------------------
 
 class StreamReader(threading.Thread):
-    """Читає RTSP в окремому потоці, щоб не накопичувалась затримка."""
+    """Reads RTSP in a separate thread so that no delay builds up."""
 
     def __init__(self, url, queue_size=60, flip=False):
         threading.Thread.__init__(self)
@@ -126,7 +146,7 @@ def iter_video_files(path):
 
 
 # --------------------------------------------------------------------------
-# Детектор
+# Detector
 # --------------------------------------------------------------------------
 
 class MeteorDetector(object):
@@ -145,7 +165,7 @@ class MeteorDetector(object):
         if args.mask:
             m = cv2.imread(args.mask, cv2.IMREAD_GRAYSCALE)
             if m is None:
-                raise IOError("Не вдалося відкрити маску " + args.mask)
+                raise IOError("Could not open the mask " + args.mask)
             m = cv2.resize(m, (self.pw, self.ph), interpolation=cv2.INTER_NEAREST)
             self.mask = (m > 127).astype(np.uint8)
 
@@ -165,7 +185,7 @@ class MeteorDetector(object):
         self.found = 0
         self.last_hits = None
 
-    # ---- основний крок ----
+    # ---- main step ----
     def process(self, ts, frame):
         gray = frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         self.history.append((self.idx, ts, gray))
@@ -204,9 +224,9 @@ class MeteorDetector(object):
         self.last_hits = clean
 
         frac = total / float(self.pw * self.ph)
-        disturbance = frac > self.a.max_fraction    # хмари, фари, спалах
+        disturbance = frac > self.a.max_fraction    # clouds, headlights, a flash
 
-        # оновлення фону і шуму: повільніше там, де щось яскраве
+        # update the background and noise: more slowly where something is bright
         alpha = self.a.bg_alpha * (5.0 if disturbance else 1.0)
         if clean is not None and not disturbance:
             amap = np.where(clean > 0, alpha * 0.1, alpha).astype(np.float32)
@@ -249,8 +269,14 @@ class MeteorDetector(object):
 
         self.idx += 1
 
+    def reset(self):
+        """Start over (after day frames): save what there is and re-learn the background."""
+        self.flush()
+        self.bg = None
+        self.warmup = self.idx + int(3 * self.fps)
+
     def flush(self):
-        """Кінець відео: зберегти те, що ще чекає."""
+        """End of video: save whatever is still waiting."""
         if self.active is not None and not self.active["reject"]:
             res = self.evaluate(self.active)
             if res:
@@ -261,7 +287,7 @@ class MeteorDetector(object):
             self.save(ev)
         self.pending = []
 
-    # ---- перевірка, чи це метеор ----
+    # ---- check whether it is a meteor ----
     def evaluate(self, ev):
         pts = np.array(ev["pts"], dtype=np.float64)
         if len(pts) < self.a.min_frames:
@@ -285,14 +311,14 @@ class MeteorDetector(object):
         else:
             corr = 0.0
 
-        k = self.pw / 960.0                    # пороги задано для ширини аналізу 960
+        k = self.pw / 960.0                    # thresholds are set for an analysis width of 960
         ok = (length >= self.a.min_length * k and
               rms <= 2.5 + 0.08 * length and
               speed >= self.a.min_speed * k and
               corr >= 0.85)
         if not ok:
             if self.a.verbose:
-                log("відкинуто: кадрів=%d довжина=%.0f швидкість=%.1f відхил=%.1f корел=%.2f"
+                log("rejected: frames=%d length=%.0f speed=%.1f deviation=%.1f corr=%.2f"
                     % (len(pts), length, speed, rms, corr))
             return None
         i0, i1 = int(np.argmin(proj)), int(np.argmax(proj))
@@ -301,7 +327,7 @@ class MeteorDetector(object):
         return {"length": length / self.scale, "speed": speed / self.scale * self.fps,
                 "p0": xy[i0] / self.scale, "p1": xy[i1] / self.scale}
 
-    # ---- збереження ----
+    # ---- saving ----
     def save(self, ev):
         frames = [h for h in self.history if ev["start"] - self.pre <= h[0] <= ev.get("save_at", ev["last"])]
         core = [h[2] for h in frames if ev["start"] <= h[0] <= ev["last"]]
@@ -345,7 +371,7 @@ class MeteorDetector(object):
                         os.path.basename(path + "_stack.jpg"),
                         os.path.basename(clip) if clip else "", self.source_name])
         self.found += 1
-        log("МЕТЕОР #%d: %s UTC, %.2f с, довжина %.0f px -> %s_stack.jpg"
+        log("METEOR #%d: %s UTC, %.2f s, length %.0f px -> %s_stack.jpg"
             % (self.found, dt.strftime("%H:%M:%S"), duration, ev["length"], base))
 
 
@@ -365,7 +391,7 @@ def write_clip(path, frames, fps):
 
 
 # --------------------------------------------------------------------------
-# Режими роботи
+# Operating modes
 # --------------------------------------------------------------------------
 
 def in_window(start, stop):
@@ -374,7 +400,7 @@ def in_window(start, stop):
     now = datetime.datetime.now().strftime("%H:%M")
     if start <= stop:
         return start <= now < stop
-    return now >= start or now < stop       # через північ
+    return now >= start or now < stop       # across midnight
 
 
 def sharpness(gray):
@@ -384,11 +410,11 @@ def sharpness(gray):
 
 
 def run_preview(args):
-    log("Підключаюся до " + args.source)
-    # черга на 2 кадри: показуємо найсвіжіший, зайве відкидаємо (повільний ПК не ламає потік)
+    log("Connecting to " + args.source)
+    # queue of 2 frames: show the freshest, drop the rest (a slow PC does not break the stream)
     reader = StreamReader(args.source, queue_size=2, flip=args.flip)
     if not reader.opened():
-        log("Не вдалося відкрити потік. Перевірте IP і що rkipc працює на платі.")
+        log("Could not open the stream. Check the IP and that rkipc is running on the board.")
         return 1
     codec = int(reader.cap.get(cv2.CAP_PROP_FOURCC) or 0)
     codec_s = "".join(chr((codec >> (8 * i)) & 0xFF) for i in range(4)).strip() if codec else "?"
@@ -396,12 +422,12 @@ def run_preview(args):
     zoom = False
     shown = 0
     t_start = time.time()
-    log("Кодек: %s. Клавіші: z - збільшити центр 1:1 (для фокусу), s - знімок, q - вихід" % codec_s)
+    log("Codec: %s. Keys: z - zoom the centre 1:1 (for focusing), s - snapshot, q - quit" % codec_s)
     while True:
         item = reader.get(5)
         if item is None:
             if reader.failed or not reader.is_alive():
-                log("Потік обірвався.")
+                log("The stream dropped.")
                 break
             continue
         frame = item[1]
@@ -414,9 +440,10 @@ def run_preview(args):
         view = cv2.cvtColor(view, cv2.COLOR_GRAY2BGR)
         shown += 1
         fps_view = shown / max(0.001, time.time() - t_start)
-        # OpenCV пише на кадрі лише латиницею
-        txt = "%dx%d %s  view %.0f fps  brightness %.0f  sharpness %.0f" % (
-            w, h, codec_s, fps_view, gray.mean(), sharpness(gray))
+        # OpenCV can only draw Latin text on the frame
+        txt = "%dx%d %s  view %.0f fps  brightness %.0f  sharpness %.0f  %s" % (
+            w, h, codec_s, fps_view, gray.mean(), sharpness(gray),
+            "DAY (colour)" if is_colour(frame) else "NIGHT (mono)")
         cv2.putText(view, txt, (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 1, cv2.LINE_AA)
         cv2.imshow("Luckfox preview (q - quit)", view)
         k = cv2.waitKey(1) & 0xFF
@@ -427,7 +454,7 @@ def run_preview(args):
         if k == ord("s"):
             name = "snapshot_%s.png" % datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
             cv2.imwrite(name, gray)
-            log("Знімок: " + name)
+            log("Snapshot: " + name)
     reader.stop()
     cv2.destroyAllWindows()
     return 0
@@ -446,13 +473,13 @@ def show_debug(det, frame):
 def run_files(args, out_dir):
     files = iter_video_files(args.source)
     if not files:
-        log("Відеофайлів не знайдено: " + args.source)
+        log("No video files found: " + args.source)
         return 1
     total = 0
     for path in files:
         cap = cv2.VideoCapture(path)
         if not cap.isOpened():
-            log("Пропускаю (не відкривається): " + path)
+            log("Skipping (cannot open): " + path)
             continue
         fps = cap.get(cv2.CAP_PROP_FPS)
         if not fps or fps > 120:
@@ -462,21 +489,33 @@ def run_files(args, out_dir):
         ok, frame = cap.read()
         if not ok:
             continue
-        log("Файл: %s (%.0f кадр/с, %d кадрів)" % (path, fps, nframes))
+        log("File: %s (%.0f fps, %d frames)" % (path, fps, nframes))
         det = MeteorDetector(args, fps, frame.shape, out_dir, os.path.basename(path))
+        check_every = max(1, int(2 * fps))
+        day = False
+        skipped = 0
         i = 0
         while ok:
-            if args.flip:
-                frame = cv2.rotate(frame, cv2.ROTATE_180)
-            det.process(t0 + i / fps, frame)
-            if args.show and not show_debug(det, frame):
-                return 0
+            if args.day_pause and i % check_every == 0:
+                was_day, day = day, is_colour(frame)
+                if day and not was_day:
+                    det.reset()
+            if day:
+                skipped += 1
+            else:
+                if args.flip:
+                    frame = cv2.rotate(frame, cv2.ROTATE_180)
+                det.process(t0 + i / fps, frame)
+                if args.show and not show_debug(det, frame):
+                    return 0
             ok, frame = cap.read()
             i += 1
         det.flush()
         cap.release()
+        if skipped:
+            log("  skipped day (colour) frames: %d" % skipped)
         total += det.found
-    log("Готово. Знайдено метеорів: %d. Результати: %s" % (total, out_dir))
+    log("Done. Meteors found: %d. Results: %s" % (total, out_dir))
     return 0
 
 
@@ -484,94 +523,122 @@ def run_stream(args, out_dir):
     det = None
     last_report = time.time()
     found_before = 0
+    day_mode = False            # camera is in day mode (colour picture) - waiting
     while True:
         if not in_window(args.start, args.stop):
             if det is not None:
                 det.flush()
                 found_before += det.found
                 det = None
-                log("Поза нічним вікном %s-%s, чекаю..." % (args.start, args.stop))
+                log("Outside the night window %s-%s, waiting..." % (args.start, args.stop))
             time.sleep(30)
             continue
 
-        log("Підключаюся до " + args.source)
+        if not day_mode:
+            log("Connecting to " + args.source)
         reader = StreamReader(args.source, flip=args.flip)
         if not reader.opened():
-            log("Не вдалося відкрити потік, повтор через 10 с.")
+            log("Could not open the stream, retrying in 10 s.")
             time.sleep(10)
             continue
         fps = reader.fps if 1 <= reader.fps <= 60 else args.fps
         reader.start()
         first = reader.get(10)
         if first is None:
-            log("Немає кадрів, перепідключаюся.")
+            log("No frames, reconnecting.")
             reader.stop()
             time.sleep(5)
             continue
+        if args.day_pause and is_colour(first[1]):
+            # by day, do not analyse and do not keep the stream open - check every minute
+            reader.stop()
+            if not day_mode:
+                log("Camera is in day mode (colour picture) - pausing, checking every minute.")
+                day_mode = True
+            time.sleep(60)
+            continue
+        if day_mode:
+            log("Camera is in night mode - starting to observe.")
+            day_mode = False
         if det is None:
             det = MeteorDetector(args, fps, first[1].shape, out_dir, args.source)
-            log("Працюю: %dx%d, %.0f кадр/с, аналіз у %dx%d. Ctrl+C - зупинити."
+            log("Running: %dx%d, %.0f fps, analysing at %dx%d. Ctrl+C to stop."
                 % (first[1].shape[1], first[1].shape[0], fps, det.pw, det.ph))
         det.process(*first)
+        check_every = max(1, int(2 * fps))
+        n = 0
         try:
             while in_window(args.start, args.stop):
                 item = reader.get(5)
                 if item is None:
                     if reader.failed or not reader.is_alive():
-                        log("Потік обірвався, перепідключаюся...")
+                        log("The stream dropped, reconnecting...")
                         break
                     continue
+                n += 1
+                if args.day_pause and n % check_every == 0 and is_colour(item[1]):
+                    det.flush()
+                    found_before += det.found
+                    det = None
+                    log("Camera switched to day mode - pausing. Found this session: %d"
+                        % found_before)
+                    day_mode = True
+                    break
                 det.process(*item)
                 if args.show and not show_debug(det, item[1]):
                     raise KeyboardInterrupt
                 if time.time() - last_report > 600:
                     last_report = time.time()
-                    msg = "Працюю. Знайдено за сеанс: %d" % (found_before + det.found)
+                    msg = "Running. Found this session: %d" % (found_before + det.found)
                     if reader.dropped:
-                        msg += ("; пропущено кадрів: %d (комп'ютер не встигає - спробуйте "
-                                "--proc-width 640 або потік /live/1)" % reader.dropped)
+                        msg += ("; frames dropped: %d (the computer cannot keep up - try "
+                                "--proc-width 640 or the /live/1 stream)" % reader.dropped)
                     log(msg)
         except KeyboardInterrupt:
             reader.stop()
-            det.flush()
-            log("Зупинено. Знайдено метеорів: %d. Результати: %s"
-                % (found_before + det.found, out_dir))
+            if det is not None:
+                det.flush()
+                found_before += det.found
+            log("Stopped. Meteors found: %d. Results: %s" % (found_before, out_dir))
             return 0
         reader.stop()
         time.sleep(3)
 
 
 def main():
-    p = argparse.ArgumentParser(description="Детектор метеорів для Luckfox Pico / RTSP / відеофайлів")
+    p = argparse.ArgumentParser(description="Meteor detector for Luckfox Pico / RTSP / video files")
     p.add_argument("--source", default="rtsp://192.168.0.106/live/0",
-                   help="RTSP-адреса, відеофайл або папка з відео")
-    p.add_argument("--out", default="meteors", help="папка для результатів")
-    p.add_argument("--preview", action="store_true", help="лише показати картинку (фокусування)")
-    p.add_argument("--show", action="store_true", help="показувати вікно з виявленими пікселями")
-    p.add_argument("--flip", action="store_true", help="перевернути кадр на 180° (камера встановлена догори дриґом)")
-    p.add_argument("--start", help="початок спостереження, ГГ:ХХ (напр. 17:00)")
-    p.add_argument("--stop", help="кінець спостереження, ГГ:ХХ (напр. 07:00)")
-    p.add_argument("--mask", help="ч/б PNG: біле - аналізувати, чорне - ігнорувати (дерева, ліхтарі)")
-    p.add_argument("--fps", type=float, default=25.0, help="кадр/с, якщо джерело не повідомляє")
-    p.add_argument("--proc-width", type=int, default=960, help="ширина кадру для аналізу")
+                   help="RTSP address, video file or folder of videos")
+    p.add_argument("--out", default="meteors", help="folder for the results")
+    p.add_argument("--preview", action="store_true", help="only show the picture (for focusing)")
+    p.add_argument("--show", action="store_true", help="show a window with the detected pixels")
+    p.add_argument("--flip", action="store_true", help="rotate the frame 180° (camera mounted upside down)")
+    p.add_argument("--start", help="start of observing, HH:MM (e.g. 17:00)")
+    p.add_argument("--stop", help="end of observing, HH:MM (e.g. 07:00)")
+    p.add_argument("--mask", help="b/w PNG: white - analyse, black - ignore (trees, street lights)")
+    p.add_argument("--fps", type=float, default=25.0, help="frame rate, if the source does not report it")
+    p.add_argument("--proc-width", type=int, default=960, help="frame width used for analysis")
     p.add_argument("--sigma", type=float, default=5.0,
-                   help="поріг у одиницях шуму (менше - чутливіше, більше хибних)")
+                   help="threshold in units of noise (lower - more sensitive, more false alarms)")
     p.add_argument("--min-bright", type=float, default=10.0,
-                   help="мінімальне перевищення фону, рівні яскравості 0..255")
-    p.add_argument("--min-area", type=int, default=2, help="мін. розмір плями, пікселів")
-    p.add_argument("--min-pixels", type=int, default=4, help="мін. яскравих пікселів у кадрі")
+                   help="minimum rise above the background, brightness levels 0..255")
+    p.add_argument("--min-area", type=int, default=2, help="min. spot size, pixels")
+    p.add_argument("--min-pixels", type=int, default=4, help="min. bright pixels in a frame")
     p.add_argument("--max-fraction", type=float, default=0.02,
-                   help="якщо змінилось більше цієї частки кадру - це не метеор (хмари, фари)")
-    p.add_argument("--min-frames", type=int, default=3, help="мін. тривалість, кадрів")
-    p.add_argument("--max-duration", type=float, default=4.0, help="макс. тривалість, с")
+                   help="if more than this share of the frame changed, it is not a meteor (clouds, headlights)")
+    p.add_argument("--min-frames", type=int, default=3, help="min. duration, frames")
+    p.add_argument("--max-duration", type=float, default=4.0, help="max. duration, s")
     p.add_argument("--min-length", type=float, default=15.0,
-                   help="мін. довжина треку, px (для ширини аналізу 960)")
+                   help="min. track length, px (for an analysis width of 960)")
     p.add_argument("--min-speed", type=float, default=1.5,
-                   help="мін. швидкість, px/кадр (для ширини аналізу 960)")
-    p.add_argument("--bg-alpha", type=float, default=0.02, help="швидкість оновлення фону")
-    p.add_argument("--pre", type=float, default=1.5, help="секунд кліпу до метеора")
-    p.add_argument("--post", type=float, default=1.0, help="секунд кліпу після метеора")
-    p.add_argument("-v", "--verbose", action="store_true", help="писати, чому події відкинуто")
+                   help="min. speed, px/frame (for an analysis width of 960)")
+    p.add_argument("--bg-alpha", type=float, default=0.02, help="how fast the background adapts")
+    p.add_argument("--pre", type=float, default=1.5, help="seconds of clip before the meteor")
+    p.add_argument("--post", type=float, default=1.0, help="seconds of clip after the meteor")
+    p.add_argument("--no-day-pause", dest="day_pause", action="store_false",
+                   help="analyse colour frames too (by default a colour picture means the camera "
+                        "is in day mode and the detector waits for night; turn off for colour cameras)")
+    p.add_argument("-v", "--verbose", action="store_true", help="print why events were rejected")
     args = p.parse_args()
 
     for name in ("start", "stop"):
@@ -580,7 +647,7 @@ def main():
             try:
                 setattr(args, name, datetime.datetime.strptime(t, "%H:%M").strftime("%H:%M"))
             except ValueError:
-                p.error("час має бути у форматі ГГ:ХХ, напр. 17:00")
+                p.error("time must be in HH:MM format, e.g. 17:00")
 
     if args.preview:
         return run_preview(args)
@@ -599,4 +666,4 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except KeyboardInterrupt:
-        log("Зупинено.")
+        log("Stopped.")
