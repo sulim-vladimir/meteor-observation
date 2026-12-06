@@ -65,6 +65,7 @@ DAYNIGHT_TIMEOK = "/tmp/meteorcam.timeok"
 DAYNIGHT_DAYS = 1100                                 # schedule for ~3 years
 DEFAULT_SUN_ANGLE = -6.0                             # end of civil twilight
 DEFAULT_DAY_EXPOSURE = "1/1000"
+DEFAULT_DAY_GAIN = 128                               # sensor analogue gain; 128 = 1x, the minimum
 
 # The script that runs on the board. Only busybox sh + awk (no maths): all the
 # sun-position calculations are done on the PC; here we only compare times.
@@ -73,6 +74,9 @@ BOARD_SCRIPT = r"""#!/bin/sh
 # Once a minute looks up the current mode in schedule.txt (lines "<UTC time, s> day|night")
 # and, if the camera is in the other mode, restarts rkipc with day.ini or night.ini.
 # The board's clock has no battery, so nothing is switched until the first NTP sync.
+#
+# In day mode it also keeps the sensor gain at the value in the location file (5th field):
+# rkipc sometimes leaves it far too high, which gives a white picture.
 #
 #   meteorcam.sh               - main loop (started by /etc/init.d/S98meteorcam)
 #   meteorcam.sh switch day    - switch by hand (the loop goes back to the schedule within a minute)
@@ -144,9 +148,32 @@ switch_to() {
     pidof rkipc >/dev/null 2>&1 || log "rkipc did not start!"
 }
 
+day_gain() {
+    awk '{ print $5 }' "$DIR/location" 2>/dev/null
+}
+
+sensor_dev() {
+    for d in /dev/v4l-subdev*; do
+        v4l2-ctl -d "$d" --get-ctrl analogue_gain >/dev/null 2>&1 && { echo "$d"; return; }
+    done
+}
+
+pin_gain() {
+    # with a manual day exposure rkipc should keep the gain low, but sometimes leaves it
+    # far too high (e.g. 1280 when day mode starts before sunrise): a white picture
+    g=$(day_gain)
+    case "$g" in '' | 0 | *[!0-9]*) return ;; esac
+    [ "$(current_mode)" = day ] || return
+    [ -n "$SENSOR" ] || SENSOR=$(sensor_dev)
+    [ -n "$SENSOR" ] || return
+    now=$(v4l2-ctl -d "$SENSOR" --get-ctrl analogue_gain 2>/dev/null | awk '{ print $2 }')
+    [ -n "$now" ] && [ "$now" != "$g" ] || return
+    v4l2-ctl -d "$SENSOR" --set-ctrl analogue_gain="$g" >/dev/null 2>&1 && log "day gain $now -> $g"
+}
+
 if [ "$1" = switch ]; then
     case "$2" in
-        day | night) switch_to "$2"; exit 0 ;;
+        day | night) switch_to "$2"; sleep 10; pin_gain; exit 0 ;;
         *) echo "Usage: $0 switch day|night"; exit 1 ;;
     esac
 fi
@@ -186,9 +213,11 @@ while true; do
         esac
         if [ "$want" != "$(current_mode)" ]; then
             switch_to "$want"
+            sleep 10
         fi
         echo "$want" >"$MODE"
     fi
+    pin_gain
     sleep 60
 done
 """
@@ -374,8 +403,9 @@ def day_settings(args):
     """Day profile: everything as in the night one, but in colour and with a short exposure.
     The factory auto-exposure (exposure_mode = auto) never goes below 1/100 s: rkipc only
     offers 50/60 Hz anti-flicker, with no "off", and passes it to the AE. At 1/100 s with
-    minimum gain a sunlit sky saturates. Manual exposure keeps automatic gain (see --gain),
-    so a manual 1/1000 exposure + automatic gain gives a normal day picture."""
+    minimum gain a sunlit sky saturates. So day mode uses a manual exposure (1/1000); rkipc
+    then picks a gain at start and keeps it, sometimes far too high, so the board script
+    pins it (--day-gain)."""
     day = {"exposure_time": args.day_exposure, "night_to_day": "day",
            "ircut_filter_action": "day"}
     if args.day_exposure == "auto":
@@ -608,12 +638,14 @@ exit 0
         return self.exists(DAYNIGHT_INIT)
 
     def daynight_location(self):
-        """(lat, lon, angle, day_exposure or None) from a previous install, or None."""
+        """(lat, lon, angle, day_exposure or None, day_gain or None) from a previous install,
+        or None."""
         rc, out, _ = self.run("cat %s/location 2>/dev/null" % DAYNIGHT_DIR)
         parts = out.split()
         try:
             return (float(parts[0]), float(parts[1]), float(parts[2]),
-                    parts[3] if len(parts) > 3 else None)
+                    parts[3] if len(parts) > 3 else None,
+                    int(parts[4]) if len(parts) > 4 else None)
         except (IndexError, ValueError):
             return None
 
@@ -630,7 +662,7 @@ exit 0
         self.write(DAYNIGHT_DIR + "/day.ini", day_text)
         self.write(DAYNIGHT_DIR + "/night.ini", night_text)
         self.write(DAYNIGHT_DIR + "/schedule.txt", sched_text)
-        self.write(DAYNIGHT_DIR + "/location", "%.6f %.6f %.2f %s\n" % location)
+        self.write(DAYNIGHT_DIR + "/location", "%.6f %.6f %.2f %s %d\n" % location)
         self.write(DAYNIGHT_INIT, INIT_SCRIPT)
         self.run("chmod 755 %s %s/meteorcam.sh" % (DAYNIGHT_INIT, DAYNIGHT_DIR))
 
@@ -774,9 +806,14 @@ def main():
     p.add_argument("--sun-angle", type=float,
                    help="meteor mode when the sun is below this angle, degrees (default -6)")
     p.add_argument("--day-exposure",
-                   help="exposure time by day (default 1/1000; automatic gain sets the brightness) "
+                   help="exposure time by day (default 1/1000, with the gain kept low: see --day-gain) "
                         "or auto - the factory auto-exposure (white frame in sunshine: it cannot "
                         "go below 1/100 s). Remembered on the board")
+    p.add_argument("--day-gain", type=int,
+                   help="sensor gain kept by day, %d (1x) .. 99614 (default %d, the lowest: rkipc "
+                        "sometimes leaves it far too high, giving a white picture). 0 = do not pin. "
+                        "Not used with --day-exposure auto. Remembered on the board"
+                        % (DEFAULT_DAY_GAIN, DEFAULT_DAY_GAIN))
     p.add_argument("--daynight-off", action="store_true",
                    help="turn off day/night switching (camera stays in meteor mode)")
     p.add_argument("--sync-time", action="store_true",
@@ -789,6 +826,8 @@ def main():
                    help="reboot the board instead of restarting rkipc")
     p.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
     args = p.parse_args()
+    if args.day_gain is not None and args.day_gain != 0 and not 128 <= args.day_gain <= 99614:
+        p.error("--day-gain must be 0 (do not pin) or 128..99614")
 
     if args.fps < 1 or args.fps > 30:
         p.error("--fps must be between 1 and 30")
@@ -864,9 +903,15 @@ def main():
                 angle = stored[2] if stored else DEFAULT_SUN_ANGLE
             if args.day_exposure is None and stored and stored[3]:
                 args.day_exposure = stored[3]
+            if args.day_gain is None and stored and stored[4] is not None:
+                args.day_gain = stored[4]
             events = sun_schedule(lat, lon, angle, time.time() - 86400, DAYNIGHT_DAYS)
         if args.day_exposure is None:
             args.day_exposure = DEFAULT_DAY_EXPOSURE
+        if args.day_gain is None:
+            args.day_gain = DEFAULT_DAY_GAIN
+        if args.day_exposure == "auto":
+            args.day_gain = 0               # automatic exposure sets the gain itself
 
         orig = factory + ".orig"
         # start from the original if the script has been run before
@@ -899,6 +944,9 @@ def main():
         if daynight:
             print("\nDay/night switching: %.2f, %.2f; meteor mode when the sun is below %.1f°."
                   % (lat, lon, angle))
+            print("Day picture: exposure %s, %s." % (
+                args.day_exposure, "sensor gain kept at %d" % args.day_gain if args.day_gain
+                else "gain not pinned"))
             print(describe_schedule(events, time.time()))
         elif installed:
             print("\nDay/night switching will be turned off; the camera stays in meteor mode.")
@@ -952,7 +1000,7 @@ def main():
                 print("The board's clock was %s by %.0f s - corrected from the PC." %
                       ("fast" if off > 0 else "slow", abs(off)))
             board.daynight_install(day_text, night_text, schedule_text(events, lat, lon, angle),
-                                   (lat, lon, angle, args.day_exposure))
+                                   (lat, lon, angle, args.day_exposure, args.day_gain))
             print("Day/night switching installed (%s, %s/)." % (DAYNIGHT_INIT, DAYNIGHT_DIR))
 
         if args.reboot:

@@ -20,6 +20,7 @@ Both scripts run on Windows 7 or later and on Linux, with Python 3.8 or later.
 - [Tuning the detector](#tuning-the-detector)
 - [Taking pictures regularly](#taking-pictures-regularly-snapshotspy)
 - [Browsing detections in a web browser](#browsing-detections-in-a-web-browser-web_serverpy)
+- [After a reinstall](#after-a-reinstall)
 - [Troubleshooting](#troubleshooting)
 
 ## Requirements
@@ -106,7 +107,8 @@ If the board has a different address or login, add `--host 192.168.1.50 --user r
 | `--daynight` | | Turn on [day/night switching](#daynight-switching). The first time, `--lat` and `--lon` are also needed. |
 | `--lat`, `--lon` | | Your location in degrees. North and east are positive, and rounding to 0.1° is fine. |
 | `--sun-angle` | `-6` | Meteor mode starts when the sun is this many degrees below the horizon. -6 is the end of civil twilight; -12 waits for a darker sky. |
-| `--day-exposure` | `1/1000` | Exposure time in day mode, with automatic gain setting the brightness, or `auto` for the factory auto-exposure. The board remembers the choice, so later runs keep it. |
+| `--day-exposure` | `1/1000` | Exposure time in day mode, or `auto` for the factory auto-exposure. The board remembers the choice, so later runs keep it. |
+| `--day-gain` | `128` | Sensor gain the board keeps in day mode: from `128` (1×, the lowest) up to `99614`, or `0` to leave the gain to `rkipc`. Not used with `--day-exposure auto`. The board remembers the choice. |
 | `--daynight-off` | | Remove day/night switching, so the camera stays in meteor mode |
 | `--sync-time` | | Set the board's clock from the PC. Use this if the board has no internet. |
 | `--factory-ini` | auto | Path to the factory config on the board, if it cannot be found automatically |
@@ -148,7 +150,9 @@ The setup script prints the upcoming switch times so you can check them. To chan
 - **The PC works out the schedule.** The setup script calculates the sun's position for your location and saves every switch time for the next 3 years. Run the setup script again before the schedule runs out; the board stays in day mode once it has.
 - **The board only compares times.** A small shell script on the board checks the schedule once a minute. When it is time to switch, it restarts `rkipc` with the day or night settings, which interrupts the video for about 5 seconds. This avoids running Python on the board, because the Luckfox Pico Plus has only about 9 MB of free memory.
 - **The board's clock comes from the internet.** The board has no battery-backed clock, so after each boot the script sets the time over NTP and resyncs every 6 hours. It stops the board's own `ntpd` service for this, because that service holds the NTP port. Until the first sync, it doesn't switch, and the camera stays in day mode, which is how it boots. If the board has no internet access, run `python luckfox_meteor_setup.py --sync-time` after each boot to set its clock from your PC.
-- **Day mode uses a fixed exposure with automatic gain.** The factory auto-exposure never goes shorter than 1/100 s, because of the 50 Hz anti-flicker setting that `rkipc` always applies, and at 1/100 s a sunlit sky is completely white. With a manual exposure such as the default `1/1000`, the camera still adjusts the gain automatically, so the picture adapts to the light. `--day-exposure auto` is still available; it works in dim light but gives a white frame in sunshine. The board remembers the choice, so later runs of the setup script keep it.
+- **Day mode uses a fixed exposure and a fixed, low gain.** The factory auto-exposure never goes shorter than 1/100 s, because of the 50 Hz anti-flicker setting that `rkipc` always applies. On a sunny day that gives a completely white frame: in a test on 6 December 2026, auto-exposure settled at 1/100 s with the lowest gain, and 99.9% of the pixels were saturated. So day mode uses a manual exposure, `1/1000` by default.
+- **The switching script keeps the gain low.** With a manual exposure, `rkipc` picks a sensor gain when it starts and doesn't adapt it afterwards. When day mode starts before sunrise, that gain is far too high (1280 was seen), and the picture stays white all day. So in day mode the switching script checks the gain once a minute and sets it back to 128 (1×, the lowest), logging each correction. Choose another value with `--day-gain`, or `0` to turn this off.
+- **The day picture doesn't adapt to the light.** 1/1000 s at the lowest gain suits a sunny day, though part of a bright blue sky still clips. On a dull day the picture is darker. Try `--day-exposure 1/500` for a brighter picture or `1/2000` for a darker one. `--day-exposure auto` is still available (without gain pinning); it works in dim light but gives a white frame in sunshine. The board remembers these choices, so later runs of the setup script keep them.
 
 ### Files on the board
 
@@ -158,6 +162,7 @@ The setup script prints the upcoming switch times so you can check them. To chan
 | `/oem/meteorcam/meteorcam.sh` | The switching script. `meteorcam.sh switch day` or `switch night` switches by hand; the schedule takes over again within a minute. |
 | `/oem/meteorcam/day.ini`, `night.ini` | The full `rkipc` settings for each mode |
 | `/oem/meteorcam/schedule.txt` | Switch times: a Unix time and a mode on each line |
+| `/oem/meteorcam/location` | Latitude, longitude, sun angle, day exposure and day gain, so later runs of the setup script can keep them |
 | `/tmp/meteorcam.log` | Switching log, shown by `--status` |
 
 `--restore` and `--daynight-off` remove all of these files.
@@ -328,6 +333,32 @@ The marks are kept in `meteors/labels.json`. Converted videos, thumbnails and sc
 
 The server has no password. Anyone on your network can open it and, without `--readonly`, mark and delete detections. Don't make it reachable from the internet.
 
+## After a reinstall
+
+Everything the camera needs is created by `luckfox_meteor_setup.py`, so nothing has to be copied by hand.
+
+**After reflashing the Luckfox board:** run the setup once with your location. The location and other choices were stored on the board, so they have to be given again:
+
+```bash
+python luckfox_meteor_setup.py --daynight --lat 50.45 --lon 30.52   # use your own location
+```
+
+This recreates the day and night settings, the UTC overlay, the switching script, the 3-year sun schedule and the day gain pinning. Add any options you had changed, such as `--day-exposure`, `--station` or `--rotate 180`.
+
+**After reinstalling the PC:**
+
+1. Clone the repository.
+2. Install the Python packages listed under [Requirements](#requirements), and ffmpeg for the web page (`sudo apt install ffmpeg` on Ubuntu).
+3. Start the detector, on a laptop with lid-close sleep blocked: `systemd-inhibit --what=handle-lid-switch:sleep python meteor_detect.py`
+
+These folders are not in git, so copy them to safety before reinstalling if you want to keep them:
+
+| Folder | Contents |
+|---|---|
+| `meteors/` | Detections, your marks (`labels.json`), `trash/` and anything you moved to `keep/` |
+| `snapshots/` | The regular pictures from `snapshots.py` |
+| `luckfox_backups/` | Copies of the board's config files from before each change. A reflashed board brings its own factory config, so these are only for reference. |
+
 ## Troubleshooting
 
 **The setup script cannot connect**
@@ -349,7 +380,7 @@ Use `--proc-width 640`, or switch to the small stream with `--source rtsp://192.
 Run `--status`. If it shows "synced: no" and the log says NTP is unavailable, the board can't reach the internet. Run `python luckfox_meteor_setup.py --sync-time` to set its clock from your PC.
 
 **The day picture is too dark or too bright**
-Try another fixed time: `--daynight --day-exposure 1/500` for a brighter picture or `1/2000` for a darker one. Avoid `auto` for daytime: it gives a white frame in sunshine.
+Try another fixed time: `--daynight --day-exposure 1/500` for a brighter picture or `1/2000` for a darker one. Avoid `auto` for daytime: it gives a white frame in sunshine. If the picture is completely white although the exposure is short, check the switching log (`--status`) for "day gain" lines: the gain pinning should correct it within a minute.
 
 **VLC can't open the stream**
 On Ubuntu and Debian, the VLC package has no RTSP support: it is built without the live555 library, and fails with "Failed to setup RTSP session". Use one of these instead:
