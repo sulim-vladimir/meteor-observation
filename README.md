@@ -1,14 +1,17 @@
 # Meteor camera on Luckfox Pico
 
-Two Python scripts that turn a **Luckfox Pico** board (Plus, Pro or Max) with an **SC3336** camera into a meteor camera:
+Scripts that turn a **Luckfox Pico** board (Plus, Pro or Max) with an **SC3336** camera into a meteor camera:
 
 | Script | Runs on | What it does |
 |---|---|---|
 | `luckfox_meteor_setup.py` | your PC | Connects to the board over SSH and changes its camera settings for night-sky video: manual exposure, night mode, the date and time in UTC on the video, H.264 stream. It can also make the camera switch by itself between a normal day picture and meteor mode at night. |
 | `snapshots.py` | your PC | Saves a picture from the stream at a regular interval (once a minute by default), for example for a time-lapse. It can run alongside the detector. |
 | `meteor_detect.py` | your PC | Watches the board's RTSP video stream (or any camera, video file or folder of videos), detects meteors and saves an image, a short clip and a CSV row for each one. |
+| `web_server.py` | your PC | A web page for reviewing detections, with live video and the camera's status. |
+| `board/` | the board | The day/night switching script and its boot script. `luckfox_meteor_setup.py` uploads them; edit them here and run the setup again to update the board. |
+| `services/` | your PC (Linux) | Runs the detector and the web page permanently as services. |
 
-Both scripts run on Windows 7 or later and on Linux, with Python 3.8 or later.
+The Python scripts run on Windows 7 or later and on Linux, with Python 3.8 or later.
 
 ## Contents
 
@@ -20,6 +23,7 @@ Both scripts run on Windows 7 or later and on Linux, with Python 3.8 or later.
 - [Tuning the detector](#tuning-the-detector)
 - [Taking pictures regularly](#taking-pictures-regularly-snapshotspy)
 - [Browsing detections in a web browser](#browsing-detections-in-a-web-browser-web_serverpy)
+- [Running everything permanently](#running-everything-permanently-linux)
 - [After a reinstall](#after-a-reinstall)
 - [Troubleshooting](#troubleshooting)
 
@@ -101,7 +105,7 @@ If the board has a different address or login, add `--host 192.168.1.50 --user r
 | `--temporal-nr` | `50` | Temporal noise reduction from 0 to 100. Higher values give less noise, but faint fast meteors get dimmer. |
 | `--gain` | `32` | Gain from 1 to 100. This has no effect at the moment (see the note above). |
 | `--station` | | Station name shown before the date and time on the video, up to 16 characters without spaces, for example `UA0005`. Later runs keep it; `--station ""` removes it. |
-| `--no-osd` | | Don't draw the date and time on the video |
+| `--no-osd` | | Don't draw the date and time on the video. The text is white at night and dark blue by day, when white would disappear against sunlit buildings. |
 | `--rotate` | `0` | Rotate the picture on the board: `0` or `180`. The ISP does this, so it costs nothing. |
 | `--record-sd` | off | The board records 5-minute MP4 files to `/mnt/sdcard` |
 | `--daynight` | | Turn on [day/night switching](#daynight-switching). The first time, `--lat` and `--lon` are also needed. |
@@ -158,8 +162,8 @@ The setup script prints the upcoming switch times so you can check them. To chan
 
 | Path | Contents |
 |---|---|
-| `/etc/init.d/S98meteorcam` | Starts the switching script at boot |
-| `/oem/meteorcam/meteorcam.sh` | The switching script. `meteorcam.sh switch day` or `switch night` switches by hand; the schedule takes over again within a minute. |
+| `/etc/init.d/S98meteorcam` | Starts the switching script at boot (from `board/S98meteorcam`) |
+| `/oem/meteorcam/meteorcam.sh` | The switching script, from `board/meteorcam.sh` in this repository. `meteorcam.sh switch day` or `switch night` switches by hand; the schedule takes over again within a minute. |
 | `/oem/meteorcam/day.ini`, `night.ini` | The full `rkipc` settings for each mode |
 | `/oem/meteorcam/schedule.txt` | Switch times: a Unix time and a mode on each line |
 | `/oem/meteorcam/location` | Latitude, longitude, sun angle, day exposure and day gain, so later runs of the setup script can keep them |
@@ -222,6 +226,8 @@ Supported formats are `.mp4`, `.avi`, `.mkv`, `.mov`, `.ts`, `.flv`, `.h264` and
 ### Keeping a laptop awake
 
 The detector can only watch while the computer is awake. On the night of 5 December 2026, closing the laptop's lid put it to sleep at 01:13, and the rest of the night was lost. Closing the lid is fine as long as sleep is blocked; the screen still switches off.
+
+If you run the detector as a service with `services/install_services.sh`, this is already taken care of. Otherwise:
 
 **Linux, only while the detector runs (recommended).** Start the detector through `systemd-inhibit`. While it runs, neither closing the lid nor being idle puts the laptop to sleep; once it stops, the normal settings apply again. No admin rights are needed.
 
@@ -337,7 +343,7 @@ At 1280×720, a picture is roughly 60–300 KB depending on the scene, so one a 
 `web_server.py` serves a page for reviewing what the detector saved. It uses the same packages as the detector, plus [ffmpeg](https://ffmpeg.org/) to make the clips playable in a browser (`sudo apt install ffmpeg` on Ubuntu). It can run at the same time as the detector.
 
 ```bash
-python web_server.py                  # then open http://localhost:8080
+python web_server.py                  # then open http://localhost:8642
 python web_server.py --readonly       # view only: no marking or deleting
 ```
 
@@ -347,20 +353,57 @@ When it starts, it also prints the address to open from a phone or another compu
 - **Each detection** has a page with the clip, the marked picture and the data. Mark it with **M** (meteor) or **F** (not a meteor); the page then moves on to the next one, so reviewing a night is quick. **U** clears the mark, **Del** deletes, and the arrow keys go to the previous or next detection.
 - **Steady track score:** for each clip, the server counts the most frames in a row in which one spot moves smoothly in a straight line. Real objects score high: the meteor of 5 December 2026 scored 24, while flickering windows and noise score 0–3. *Likely meteors* shows clips with 8 or more.
 - **Deleting** moves the files to `meteors/trash/`, so a mistake can be undone by moving them back. *Delete all 'not a meteor'* does this for every detection of the night marked as not a meteor.
-- **Live view** shows a fresh picture from the camera, refreshed every 30 s.
+- **Live view** shows live video from the camera (about 5 frames per second, a few seconds behind), and below it the camera's status: mode, the exposure and gain the sensor is using right now, the board's clock, the settings, the next switch times and the switching log. Charts show the gain and exposure over the last 24 hours, with night mode shaded, so you can see, for example, which gain the camera chose for the night. The server reads all this from the board over SSH once a minute, and only reads: it changes nothing. The video is decoded only while someone is watching.
 
-The marks are kept in `meteors/labels.json`. Converted videos, thumbnails and scores are kept in `meteors/.web/`; that folder is safe to delete, and the server makes them again.
+The marks are kept in `meteors/labels.json`. Converted videos, thumbnails, scores and the camera readings (`camera_history.csv`, kept for 14 days) are in `meteors/.web/`; that folder is safe to delete, and the server makes them again.
 
 | Option | Default | Meaning |
 |---|---|---|
 | `--dir` | `meteors` | Folder with the detections |
-| `--port` | `8080` | Port |
+| `--port` | `8642` | Port |
 | `--host` | `0.0.0.0` | Address to listen on. The default accepts connections from your whole network; `127.0.0.1` allows this computer only. |
 | `--readonly` | | View only: no marking or deleting |
 | `--no-scores` | | Don't compute the steady track score |
-| `--source` | `rtsp://192.168.0.106/live/0` | Camera stream for the live view |
+| `--source` | `rtsp://192.168.0.106/live/0` | Camera stream for the live video |
+| `--board` | `192.168.0.106` | Camera board to read the status from |
+| `--board-user`, `--board-password` | `root`, `luckfox` | SSH login on the board |
+| `--no-camera` | | Don't read or record the camera's status |
 
 The server has no password. Anyone on your network can open it and, without `--readonly`, mark and delete detections. Don't make it reachable from the internet.
+
+## Running everything permanently (Linux)
+
+`services/install_services.sh` installs the detector and the web page as systemd user services. They start whenever you log in, restart by themselves if they stop, and the detector keeps the laptop awake while it runs (see [Keeping a laptop awake](#keeping-a-laptop-awake)). No admin rights are needed.
+
+```bash
+sh services/install_services.sh             # install (or update) and start both
+sh services/install_services.sh --remove    # stop and remove both
+```
+
+Then open the web page at `http://localhost:8642`, or at the address of this computer from a phone.
+
+| Task | Command |
+|---|---|
+| See what the detector is doing | `journalctl --user -u meteor-detect -f` |
+| See the web server's messages | `journalctl --user -u meteor-web -f` |
+| Status | `systemctl --user status meteor-detect meteor-web` |
+| Restart after updating the code | `systemctl --user restart meteor-detect meteor-web` |
+| Stop until the next login | `systemctl --user stop meteor-detect` |
+
+Don't start `meteor_detect.py` by hand while the service runs, or every meteor is saved twice.
+
+**Extra options** go in `~/.config/meteor-observation.env`, then restart the services:
+
+```bash
+DETECT_OPTS=--station UA0005 --strict
+WEB_OPTS=--readonly
+```
+
+**Starting at boot.** User services start when you log in. To start them at boot, before anyone logs in (for example after a power cut), run this once:
+
+```bash
+sudo loginctl enable-linger $USER
+```
 
 ## After a reinstall
 
@@ -378,7 +421,7 @@ This recreates the day and night settings, the UTC overlay, the switching script
 
 1. Clone the repository.
 2. Install the Python packages listed under [Requirements](#requirements), and ffmpeg for the web page (`sudo apt install ffmpeg` on Ubuntu).
-3. Start the detector, on a laptop with sleep blocked (see [Keeping a laptop awake](#keeping-a-laptop-awake)): `systemd-inhibit --what=handle-lid-switch:sleep python meteor_detect.py`
+3. Install the services again: `sh services/install_services.sh` (see [Running everything permanently](#running-everything-permanently-linux)). This starts the detector and the web page, and keeps the laptop awake.
 
 These folders are not in git, so copy them to safety before reinstalling if you want to keep them:
 

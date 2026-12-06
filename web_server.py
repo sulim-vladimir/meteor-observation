@@ -2,7 +2,7 @@
 """
 A small web page for browsing the detections that meteor_detect.py saves.
 
-  python web_server.py                    # http://<this computer>:8080
+  python web_server.py                    # http://<this computer>:8642
   python web_server.py --port 8000 --readonly
 
 Detections are grouped by night (the evening's date) and shown newest first. Each
@@ -52,6 +52,8 @@ ARGS = None
 LOCK = threading.Lock()         # labels.json, scores.json, trash moves
 CONVERT_LOCK = threading.Lock()
 LIVE = {"t": 0.0, "jpg": None, "lock": threading.Lock()}
+VIDEO_FPS = 5                   # frames per second sent to the browser in the live video
+VIDEO_WIDTH = 960
 
 
 # --------------------------------------------------------------------------
@@ -264,6 +266,68 @@ def live_jpeg():
         return LIVE["jpg"]
 
 
+class LiveVideo(object):
+    """Turns the camera's RTSP stream into JPEG frames for the browser (MJPEG). Runs only
+    while at least one browser is watching, so it costs nothing otherwise."""
+
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.jpg, self.seq, self.clients = None, 0, 0
+        self.thread = None
+
+    def frames(self):
+        """Yields new JPEG frames for one viewer."""
+        with self.cond:
+            self.clients += 1
+            if self.thread is None or not self.thread.is_alive():
+                self.thread = threading.Thread(target=self.run, daemon=True)
+                self.thread.start()
+        try:
+            with self.cond:
+                seen = self.seq if self.jpg is None else self.seq - 1   # show the latest frame at once
+            while True:
+                with self.cond:
+                    if not self.cond.wait_for(lambda: self.seq != seen and self.jpg is not None, timeout=15):
+                        return                  # the camera stopped sending
+                    seen, jpg = self.seq, self.jpg
+                yield jpg
+        finally:
+            with self.cond:
+                self.clients -= 1
+
+    def run(self):
+        import cv2
+        cap = cv2.VideoCapture(ARGS.source)
+        last = 0.0
+        try:
+            while True:
+                with self.cond:
+                    if self.clients <= 0:
+                        return
+                ok, frame = cap.read()      # read every frame, so no delay builds up
+                if not ok:
+                    time.sleep(1)
+                    cap.release()
+                    cap = cv2.VideoCapture(ARGS.source)
+                    continue
+                if time.time() - last < 1.0 / VIDEO_FPS:
+                    continue
+                last = time.time()
+                h, w = frame.shape[:2]
+                if w > VIDEO_WIDTH:
+                    frame = cv2.resize(frame, (VIDEO_WIDTH, int(h * VIDEO_WIDTH / w)),
+                                       interpolation=cv2.INTER_AREA)
+                jpg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])[1].tobytes()
+                with self.cond:
+                    self.jpg, self.seq = jpg, self.seq + 1
+                    self.cond.notify_all()
+        finally:
+            cap.release()
+
+
+VIDEO = LiveVideo()
+
+
 # --------------------------------------------------------------------------
 # Steady-track score
 # --------------------------------------------------------------------------
@@ -364,6 +428,16 @@ button.meteor{background:#238636;border-color:#238636;color:#fff}
 button.false{background:#6e3630;border-color:#6e3630;color:#fff}
 .bar{display:flex;flex-wrap:wrap;align-items:center;gap:4px 14px;margin:10px 0}
 .empty{padding:30px 18px;color:#8b949e}
+h2{font-size:16px;margin:22px 0 8px;font-weight:600}
+.tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:10px}
+.tile{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:8px 12px}
+.tile .k{color:#8b949e;font-size:13px} .tile .v{font-size:18px;margin-top:2px}
+figure.chart{margin:10px 0 16px;background:#161b22;border:1px solid #30363d;border-radius:8px;padding:10px 12px}
+figure.chart figcaption{margin-bottom:6px}
+.plot{position:relative} .plot svg{width:100%;height:auto;display:block}
+.tip{position:absolute;background:#0d1117;border:1px solid #30363d;border-radius:6px;padding:3px 8px;
+ font-size:13px;white-space:nowrap;pointer-events:none}
+pre{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:10px;overflow-x:auto;font-size:13px}
 """
 
 JS = """
@@ -509,13 +583,343 @@ document.addEventListener('keydown', e => {
     return page(d["local"].strftime("Detection %H:%M:%S"), body, keys)
 
 
+
+# --------------------------------------------------------------------------
+# Camera status (read over SSH, like luckfox_meteor_setup.py) and its history
+# --------------------------------------------------------------------------
+
+CAMERA = {"lock": threading.Lock(), "status": None, "t": 0.0, "error": None}
+SENSOR_ROWS = 1296              # SC3336 sensor height; exposure is set in sensor lines
+HISTORY_DAYS = 14
+
+STATUS_CMD = r"""
+echo @@time; date -u '+%Y-%m-%d %H:%M:%S'
+echo @@uptime; cut -d' ' -f1 /proc/uptime
+echo @@mode; cat /tmp/meteorcam.mode 2>/dev/null
+echo @@synced; [ -f /tmp/meteorcam.timeok ] && echo yes || echo no
+echo @@rkipc; pidof rkipc
+echo @@sensor
+for d in /dev/v4l-subdev*; do
+    v4l2-ctl -d "$d" --get-ctrl exposure,analogue_gain,vertical_blanking 2>/dev/null && break
+done
+echo @@location; cat /oem/meteorcam/location 2>/dev/null
+echo @@next; awk -v now="$(date +%s)" '$1 > now { print; n++ } n == 4 { exit }' /oem/meteorcam/schedule.txt 2>/dev/null
+echo @@log; tail -n 15 /tmp/meteorcam.log 2>/dev/null
+echo @@mem; free | awk 'NR == 2 { print $4 }'
+echo @@ini; cat /userdata/rkipc.ini
+"""
+
+
+def parse_ini(lines):
+    out, sec = {}, None
+    for line in lines:
+        line = line.split(";", 1)[0].strip() if not line.lstrip().startswith(("0 =", "1 =")) else ""
+        if line.startswith("[") and line.endswith("]"):
+            sec = out.setdefault(line[1:-1], {})
+        elif sec is not None and "=" in line:
+            k, v = line.split("=", 1)
+            sec[k.strip()] = v.strip()
+    return out
+
+
+def read_camera():
+    import paramiko
+    c = paramiko.SSHClient()
+    c.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    c.connect(ARGS.board, username=ARGS.board_user, password=ARGS.board_password, timeout=8,
+              banner_timeout=8, auth_timeout=8, look_for_keys=False, allow_agent=False)
+    try:
+        _, o, _ = c.exec_command(STATUS_CMD, timeout=20)
+        out = o.read().decode("utf-8", errors="replace")
+    finally:
+        c.close()
+    parts, key = {}, None
+    for line in out.splitlines():
+        if line.startswith("@@"):
+            key = line[2:].strip()
+            parts[key] = []
+        elif key:
+            parts[key].append(line)
+    one = lambda k: (parts.get(k) or [""])[0].strip()
+    sensor = {}
+    for line in parts.get("sensor", []):
+        if ":" in line:
+            k, v = line.split(":", 1)
+            try:
+                sensor[k.strip()] = int(v.strip())
+            except ValueError:
+                pass
+    ini = parse_ini(parts.get("ini", []))
+    adj = ini.get("isp.0.adjustment", {})
+    fps = float(adj.get("fps") or ini.get("video.0", {}).get("dst_frame_rate_num") or 25)
+    st = {"time": one("time"), "mode": one("mode") or "?", "synced": one("synced") == "yes",
+          "rkipc": bool(one("rkipc")), "ini": ini, "fps": fps,
+          "log": parts.get("log", []), "location": one("location").split(),
+          "next": [l.split() for l in parts.get("next", []) if len(l.split()) == 2]}
+    try:
+        st["uptime"] = float(one("uptime"))
+    except ValueError:
+        st["uptime"] = None
+    try:
+        st["free_kb"] = int(one("mem"))
+    except ValueError:
+        st["free_kb"] = None
+    if "exposure" in sensor and "analogue_gain" in sensor:
+        line_s = 1.0 / (fps * (SENSOR_ROWS + sensor.get("vertical_blanking", 336)))
+        st["exposure_ms"] = sensor["exposure"] * line_s * 1000.0
+        st["gain"] = sensor["analogue_gain"] / 128.0
+        st["sensor"] = sensor
+    return st
+
+
+def camera_status(max_age=20):
+    """The latest camera status, read again if older than max_age seconds."""
+    with CAMERA["lock"]:
+        if CAMERA["status"] is not None and time.time() - CAMERA["t"] < max_age:
+            return CAMERA["status"], CAMERA["error"]
+        try:
+            CAMERA["status"], CAMERA["error"] = read_camera(), None
+        except Exception as e:          # board off, wrong password, paramiko missing...
+            CAMERA["status"], CAMERA["error"] = None, "%s: %s" % (type(e).__name__, e)
+        CAMERA["t"] = time.time()
+        return CAMERA["status"], CAMERA["error"]
+
+
+def history_path():
+    return os.path.join(web_dir(), "camera_history.csv")
+
+
+def read_history(since):
+    rows = []
+    try:
+        with open(history_path(), newline="") as fh:
+            for r in csv.reader(fh):
+                try:
+                    t = float(r[0])
+                except (ValueError, IndexError):
+                    continue
+                if t >= since:
+                    rows.append((t, r[1], float(r[2]) if r[2] else None, float(r[3]) if r[3] else None))
+    except OSError:
+        pass
+    return rows
+
+
+def camera_worker():
+    """Records mode, exposure and gain once a minute, keeping HISTORY_DAYS days."""
+    rows = read_history(time.time() - HISTORY_DAYS * 86400)
+    with open(history_path(), "w", newline="") as fh:           # drop old rows
+        w = csv.writer(fh)
+        for r in rows:
+            w.writerow([int(r[0]), r[1], "" if r[2] is None else "%.3f" % r[2],
+                        "" if r[3] is None else "%.3f" % r[3]])
+    while True:
+        st, err = camera_status(max_age=5)
+        with open(history_path(), "a", newline="") as fh:
+            w = csv.writer(fh)
+            if st is None:
+                w.writerow([int(time.time()), "offline", "", ""])
+            else:
+                mode = st["mode"] if st["rkipc"] else "stopped"
+                w.writerow([int(time.time()), mode,
+                            "%.3f" % st["exposure_ms"] if "exposure_ms" in st else "",
+                            "%.3f" % st["gain"] if "gain" in st else ""])
+        time.sleep(60 - time.time() % 60)
+
+
+def fmt_exposure(ms):
+    if ms is None:
+        return "?"
+    if ms >= 1000:
+        return "%.1f s" % (ms / 1000.0)
+    return "1/%d s (%.2f ms)" % (round(1000.0 / ms), ms) if ms < 1000 else "%.0f ms" % ms
+
+
+def svg_history(rows, idx, title, unit, fmt):
+    """A line chart of one value over the last 24 hours (log scale), night shaded."""
+    W, H, L, R, T, B = 1000, 200, 64, 14, 12, 28
+    now = time.time()
+    t0 = now - 86400
+    pts = [(r[0], r[idx], r[1]) for r in rows if r[0] >= t0 and r[idx] and r[idx] > 0]
+    if not pts:
+        return "<p class='muted'>%s: no data yet. A value is recorded once a minute.</p>" % title
+    import math as m
+    vals = [p[1] for p in pts]
+    lo = 10 ** m.floor(m.log10(min(vals)))
+    hi = 10 ** m.ceil(m.log10(max(vals)))
+    if hi <= lo:
+        hi = lo * 10
+    X = lambda t: L + (t - t0) / 86400.0 * (W - L - R)
+    Y = lambda v: T + (1 - (m.log10(v) - m.log10(lo)) / (m.log10(hi) - m.log10(lo))) * (H - T - B)
+    out = ["<figure class='chart'><figcaption>%s <span class='muted'>(%s, log scale; "
+           "shaded = night mode)</span></figcaption>" % (title, unit),
+           "<div class='plot'><svg viewBox='0 0 %d %d' role='img' aria-label='%s over the last 24 hours'>"
+           % (W, H, html.escape(title))]
+    # night bands
+    band = None
+    for r in rows + [(now + 1, "", None, None)]:
+        if r[0] < t0:
+            continue
+        if r[1] == "night" and band is None:
+            band = r[0]
+        elif r[1] != "night" and band is not None:
+            out.append("<rect x='%.1f' y='%d' width='%.1f' height='%d' fill='#21262d'/>"
+                       % (X(band), T, max(1.0, X(min(r[0], now)) - X(band)), H - T - B))
+            band = None
+    # grid: decades (and 2, 5 between them)
+    d = lo
+    while d <= hi * 1.0001:
+        for k in (1, 2, 5):
+            v = d * k
+            if lo <= v <= hi * 1.0001:
+                y = Y(v)
+                out.append("<line x1='%d' x2='%d' y1='%.1f' y2='%.1f' stroke='#30363d' stroke-width='%s'/>"
+                           % (L, W - R, y, y, "1" if k == 1 else "0.5"))
+                out.append("<text x='%d' y='%.1f' fill='#8b949e' font-size='12' text-anchor='end' "
+                           "dominant-baseline='middle'>%s</text>" % (L - 6, y, fmt(v)))
+        d *= 10
+    # time axis: every 3 hours, local time
+    first = (int(t0) // 10800 + 1) * 10800
+    for t in range(first, int(now) + 1, 10800):
+        x = X(t)
+        out.append("<line x1='%.1f' x2='%.1f' y1='%d' y2='%d' stroke='#30363d' stroke-width='0.5'/>"
+                   % (x, x, T, H - B))
+        out.append("<text x='%.1f' y='%d' fill='#8b949e' font-size='12' text-anchor='middle'>%s</text>"
+                   % (x, H - 8, datetime.datetime.fromtimestamp(t).strftime("%H:%M")))
+    # the line, broken where readings are missing (board off or unreachable)
+    seg, prev = [], None
+    for t, v, mode in pts:
+        if prev is not None and t - prev > 180 and seg:
+            out.append("<polyline fill='none' stroke='#338ced' stroke-width='2' stroke-linejoin='round' "
+                       "stroke-linecap='round' points='%s'/>" % " ".join(seg))
+            seg = []
+        seg.append("%.1f,%.1f" % (X(t), Y(v)))
+        prev = t
+    if seg:
+        out.append("<polyline fill='none' stroke='#338ced' stroke-width='2' stroke-linejoin='round' "
+                   "stroke-linecap='round' points='%s'/>" % " ".join(seg))
+    out.append("<line class='xh' x1='0' x2='0' y1='%d' y2='%d' stroke='#8b949e' stroke-width='1' "
+               "visibility='hidden'/><circle class='dot' r='5' fill='#338ced' stroke='#161b22' "
+               "stroke-width='2' visibility='hidden'/>" % (T, H - B))
+    out.append("<rect class='hit' x='%d' y='%d' width='%d' height='%d' fill='transparent'/></svg>"
+               % (L, T, W - L - R, H - T - B))
+    data = [[round(X(t), 1), round(Y(v), 1), "%s  %s  (%s)" % (
+        datetime.datetime.fromtimestamp(t).strftime("%H:%M"), fmt(v), mode)] for t, v, mode in pts]
+    out.append("<div class='tip' hidden></div></div><script type='application/json'>%s</script></figure>"
+               % json.dumps(data).replace("</", "<\\/"))
+    return "".join(out)
+
+
+CHART_JS = """
+function initCharts() {
+document.querySelectorAll('figure.chart').forEach(fig => {
+  const svg = fig.querySelector('svg'), data = JSON.parse(fig.querySelector('script').textContent);
+  const xh = svg.querySelector('.xh'), dot = svg.querySelector('.dot'), tip = fig.querySelector('.tip');
+  const hide = () => { xh.setAttribute('visibility','hidden'); dot.setAttribute('visibility','hidden'); tip.hidden = true; };
+  svg.querySelector('.hit').addEventListener('mousemove', e => {
+    const pt = svg.createSVGPoint(); pt.x = e.clientX; pt.y = e.clientY;
+    const x = pt.matrixTransform(svg.getScreenCTM().inverse()).x;
+    let best = data[0]; for (const d of data) if (Math.abs(d[0]-x) < Math.abs(best[0]-x)) best = d;
+    xh.setAttribute('x1', best[0]); xh.setAttribute('x2', best[0]); xh.setAttribute('visibility','visible');
+    dot.setAttribute('cx', best[0]); dot.setAttribute('cy', best[1]); dot.setAttribute('visibility','visible');
+    tip.textContent = best[2]; tip.hidden = false;
+    const r = svg.getBoundingClientRect(), k = r.width / svg.viewBox.baseVal.width;
+    tip.style.left = Math.min(best[0]*k + 12, r.width - tip.offsetWidth - 4) + 'px';
+    tip.style.top = Math.max(0, best[1]*k - 36) + 'px';
+  });
+  svg.querySelector('.hit').addEventListener('mouseleave', hide);
+});
+}
+initCharts();
+setInterval(async () => {
+  try {
+    const r = await fetch('/camera.html');
+    if (r.ok) { document.getElementById('camera').innerHTML = await r.text(); initCharts(); }
+  } catch (e) {}
+}, 60000);
+"""
+
+
+def camera_section():
+    st, err = camera_status()
+    if st is None:
+        return ("<h2>Camera</h2><p class='muted'>Could not read the camera's status from %s: %s</p>"
+                % (html.escape(ARGS.board), html.escape(err or "unknown error")))
+    ini = st["ini"]
+    g = lambda sec, key, default="?": ini.get(sec, {}).get(key, default)
+    up = st.get("uptime")
+    uptxt = ("%dd %dh %dm" % (up // 86400, up % 86400 // 3600, up % 3600 // 60)) if up else "?"
+    mode = {"night": "Night (meteors)", "day": "Day"}.get(st["mode"], st["mode"])
+    tiles = [("Mode", mode),
+             ("Exposure now", fmt_exposure(st.get("exposure_ms"))),
+             ("Sensor gain now", "%.2f×" % st["gain"] if "gain" in st else "?"),
+             ("Camera software", "running" if st["rkipc"] else "NOT running"),
+             ("Board clock", "synced" if st["synced"] else "not synced yet"),
+             ("Board up", uptxt)]
+    out = ["<h2>Camera now <span class='muted'>(%s UTC on the board)</span></h2><div class='tiles'>%s</div>"
+           % (html.escape(st["time"]),
+              "".join("<div class='tile'><div class='k'>%s</div><div class='v'>%s</div></div>"
+                      % (k, html.escape(v)) for k, v in tiles))]
+    rows = read_history(time.time() - 86400)
+    out.append("<h2>Last 24 hours</h2>")
+    out.append(svg_history(rows, 3, "Sensor gain", "times 1×", lambda v: ("%g×" % v)))
+    out.append(svg_history(rows, 2, "Exposure", "milliseconds", lambda v: ("%g ms" % v)))
+    out.append("<p class='muted'><a href='/camera_history.csv'>Download the readings (CSV)</a>: "
+               "one row a minute with the time, mode, exposure in ms and gain.</p>")
+
+    exp = ini.get("isp.0.exposure", {})
+    conf = [("Exposure", "%s, %s" % (exp.get("exposure_mode", "?"), exp.get("exposure_time", "?"))
+             if exp.get("exposure_mode") == "manual" else exp.get("exposure_mode", "?")),
+            ("Gain", exp.get("gain_mode", "?") + (" (the board keeps it at %s by day)" % st["location"][4]
+                                                 if len(st["location"]) > 4 and st["location"][4] not in ("", "0")
+                                                 else "")),
+            ("Mode in the settings", g("isp.0.night_to_day", "night_to_day")),
+            ("Infrared filter", g("isp.0.night_to_day", "ircut_filter_action", "?")),
+            ("Video", "%s×%s, %s fps, %s, %s kbit/s max" % (g("video.0", "width"), g("video.0", "height"),
+                                                           g("video.0", "dst_frame_rate_num"),
+                                                           g("video.0", "output_data_type"), g("video.0", "max_rate"))),
+            ("Noise reduction", "%s, spatial %s, temporal %s" % (g("isp.0.enhancement", "noise_reduce_mode"),
+                                                                 g("isp.0.enhancement", "spatial_denoise_level"),
+                                                                 g("isp.0.enhancement", "temporal_denoise_level"))),
+            ("Picture", "sharpness %s, brightness %s, contrast %s" % (g("isp.0.adjustment", "sharpness"),
+                                                                     g("isp.0.adjustment", "brightness"),
+                                                                     g("isp.0.adjustment", "contrast"))),
+            ("Rotation", {"close": "none", "centrosymmetric": "180°", "flip": "flipped vertically",
+                          "mirror": "mirrored"}.get(g("isp.0.video_adjustment", "image_flip"),
+                                                    g("isp.0.video_adjustment", "image_flip"))),
+            ("Anti-flicker", g("isp.0.video_adjustment", "power_line_frequency_mode")),
+            ("Text on the video", ", ".join(
+                ([g("osd.0", "display_text", "")] if g("osd.0", "enabled", "0") == "1" else []) +
+                (["date and time (UTC)"] if g("osd.1", "enabled", "0") == "1" else [])) or "none")]
+    loc = st["location"]
+    if len(loc) >= 3:
+        conf.append(("Location", "%s, %s; meteor mode when the sun is below %s°" % (loc[0], loc[1], loc[2])))
+    nxt = []
+    for t, m_ in st["next"]:
+        try:
+            tt = datetime.datetime.fromtimestamp(int(t))
+        except ValueError:
+            continue
+        nxt.append("%s to %s" % (tt.strftime("%a %d %b %H:%M"), {"night": "night", "day": "day"}.get(m_, m_)))
+    if nxt:
+        conf.append(("Next switches", "; ".join(nxt[:3])))
+    if st.get("free_kb") is not None:
+        conf.append(("Free memory on the board", "%d KB" % st["free_kb"]))
+    out.append("<h2>Settings</h2><table>%s</table>" % "".join(
+        "<tr><td class='muted'>%s</td><td>%s</td></tr>" % (k, html.escape(str(v))) for k, v in conf))
+    out.append("<h2>Switching log</h2><pre>%s</pre>" % html.escape("\n".join(st["log"][-15:])))
+    return "".join(out)
+
 def live_page():
-    body = ("<header><h1>Live view</h1><span class='sub'>refreshes every 30 s</span>"
+    body = ("<header><h1>Live view</h1><span class='sub'>live video (%d frames/s, a few seconds "
+            "behind), camera status every minute</span>"
             "<a class='btn' href='/'>&larr; Detections</a></header><div class='wrap'>"
-            "<img class='big' id='live' src='/live.jpg?t=0' alt='No picture from the camera'>"
-            "<p class='muted'>%s</p></div>" % html.escape(ARGS.source))
-    script = "setInterval(()=>{document.getElementById('live').src='/live.jpg?t='+Date.now()},30000);"
-    return page("Live view", body, script)
+            "<img class='big' id='live' src='/live.mjpg' alt='No video from the camera'>"
+            "<p class='muted'>%s &middot; <a href='#' onclick=\"document.getElementById('live').src="
+            "'/live.mjpg?'+Date.now();return false\">reconnect the video</a></p>"
+            "<div id='camera'>%s</div></div>"
+            % (VIDEO_FPS, html.escape(ARGS.source), camera_section() if ARGS.camera else ""))
+    return page("Live view", body, CHART_JS if ARGS.camera else "")
 
 
 # --------------------------------------------------------------------------
@@ -583,6 +987,22 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_html(index_page(params))
             if path == "/live":
                 return self.send_html(live_page())
+            if path == "/live.mjpg":
+                self.send_response(200)
+                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                for jpg in VIDEO.frames():
+                    self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n"
+                                     % len(jpg) + jpg + b"\r\n")
+                return
+            if path == "/camera.html":
+                return self.send_html(camera_section() if ARGS.camera else "")
+            if path == "/camera_history.csv":
+                if not os.path.exists(history_path()):
+                    return self.send_html("No readings yet.", 404)
+                with open(history_path(), "rb") as fh:
+                    return self.send_bytes(b"unix_time,mode,exposure_ms,gain\n" + fh.read(), "text/csv")
             if path == "/live.jpg":
                 jpg = live_jpeg()
                 if jpg is None:
@@ -651,9 +1071,14 @@ def main():
     p.add_argument("--host", default="0.0.0.0",
                    help="address to listen on (default: all, so phones on your network can open it; "
                         "127.0.0.1 = this computer only)")
-    p.add_argument("--port", type=int, default=8080, help="port (default 8080)")
+    p.add_argument("--port", type=int, default=8642, help="port (default 8642)")
     p.add_argument("--source", default="rtsp://192.168.0.106/live/0", help="camera stream for the live view")
     p.add_argument("--readonly", action="store_true", help="view only: no marking or deleting")
+    p.add_argument("--board", default="192.168.0.106", help="camera board address, for its status")
+    p.add_argument("--board-user", default="root", help="SSH user on the board (default root)")
+    p.add_argument("--board-password", default="luckfox", help="SSH password on the board (default luckfox)")
+    p.add_argument("--no-camera", dest="camera", action="store_false",
+                   help="do not read or record the camera's status")
     p.add_argument("--no-scores", dest="scores", action="store_false",
                    help="do not compute the steady-track score for each clip")
     ARGS = p.parse_args()
@@ -664,6 +1089,8 @@ def main():
         print("Note: ffmpeg not found - clips will not play in the browser (sudo apt install ffmpeg).")
     if ARGS.scores:
         threading.Thread(target=score_worker, daemon=True).start()
+    if ARGS.camera:
+        threading.Thread(target=camera_worker, daemon=True).start()
     srv = ThreadingHTTPServer((ARGS.host, ARGS.port), Handler)
     shown = "localhost" if ARGS.host in ("0.0.0.0", "") else ARGS.host
     print("Serving %s on http://%s:%d/%s. Ctrl+C to stop."

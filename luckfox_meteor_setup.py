@@ -69,182 +69,19 @@ DEFAULT_DAY_GAIN = 128                               # sensor analogue gain; 128
 
 # The script that runs on the board. Only busybox sh + awk (no maths): all the
 # sun-position calculations are done on the PC; here we only compare times.
-BOARD_SCRIPT = r"""#!/bin/sh
-# Day/night switching for the meteor camera (installed by luckfox_meteor_setup.py --daynight).
-# Once a minute looks up the current mode in schedule.txt (lines "<UTC time, s> day|night")
-# and, if the camera is in the other mode, restarts rkipc with day.ini or night.ini.
-# The board's clock has no battery, so nothing is switched until the first NTP sync.
-#
-# In day mode it also keeps the sensor gain at the value in the location file (5th field):
-# rkipc sometimes leaves it far too high, which gives a white picture.
-#
-#   meteorcam.sh               - main loop (started by /etc/init.d/S98meteorcam)
-#   meteorcam.sh switch day    - switch by hand (the loop goes back to the schedule within a minute)
+BOARD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "board")
 
-DIR=${METEORCAM_DIR:-/oem/meteorcam}
-INI=/userdata/rkipc.ini
-LOG=/tmp/meteorcam.log
-TIMEOK=/tmp/meteorcam.timeok
-MODE=/tmp/meteorcam.mode
 
-[ -f /etc/profile.d/RkEnv.sh ] && . /etc/profile.d/RkEnv.sh
-export PATH="$PATH:/oem/usr/bin:/usr/bin:/usr/sbin:/bin:/sbin"
+def board_file(name):
+    """A script from the board/ folder, with Unix line endings whatever git did on checkout:
+    the board's shell does not accept Windows line endings."""
+    path = os.path.join(BOARD_DIR, name)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read().replace("\r\n", "\n")
+    except OSError:
+        raise SystemExit("Missing %s - it comes with this script (the board/ folder of the repository)." % path)
 
-log() {
-    echo "$(date -u '+%Y-%m-%d %H:%M:%S') UTC  $*" >>"$LOG"
-    if [ "$(wc -c <"$LOG")" -gt 30000 ]; then
-        tail -n 100 "$LOG" >"$LOG.tmp" && mv -f "$LOG.tmp" "$LOG"
-    fi
-}
-
-sync_clock() {
-    # the system ntpd (S49ntp) holds port 123, and then a one-off ntpd -q fails;
-    # from then on we keep the clock ourselves, syncing every 6 hours
-    killall ntpd 2>/dev/null && sleep 1
-    ntpd -q -g -n -c /etc/ntp.conf >/dev/null 2>&1 &
-    p=$!
-    i=0
-    while kill -0 $p 2>/dev/null && [ $i -lt 60 ]; do sleep 1; i=$((i + 1)); done
-    if kill -0 $p 2>/dev/null; then
-        kill $p 2>/dev/null
-        wait $p 2>/dev/null
-        return 1
-    fi
-    wait $p
-}
-
-wanted_mode() {
-    awk -v now="$(date +%s)" '/^#/ { next } ($1 + 0) <= (now + 0) { m = $2 } END { print m }' \
-        "$DIR/schedule.txt"
-}
-
-current_mode() {
-    awk '/^\[isp\.0\.night_to_day\]/ { s = 1; next }
-         /^\[/ { s = 0 }
-         s && $1 == "night_to_day" { print $3; exit }' "$INI"
-}
-
-start_rkipc() {
-    cd /
-    if [ -d /oem/usr/share/iqfiles ]; then
-        setsid rkipc -a /oem/usr/share/iqfiles </dev/null >/dev/null 2>&1 &
-    else
-        setsid rkipc </dev/null >/dev/null 2>&1 &
-    fi
-}
-
-switch_to() {
-    log "switching to $1"
-    # rkipc writes its settings to $INI when it exits, so stop it first
-    killall rkipc 2>/dev/null
-    i=0
-    while pidof rkipc >/dev/null 2>&1 && [ $i -lt 20 ]; do sleep 1; i=$((i + 1)); done
-    pidof rkipc >/dev/null 2>&1 && killall -9 rkipc 2>/dev/null
-    sleep 1
-    cp -f "$DIR/$1.ini" "$INI.tmp" && mv -f "$INI.tmp" "$INI" && sync
-    start_rkipc
-    i=0
-    while ! pidof rkipc >/dev/null 2>&1 && [ $i -lt 20 ]; do sleep 1; i=$((i + 1)); done
-    pidof rkipc >/dev/null 2>&1 || log "rkipc did not start!"
-}
-
-day_gain() {
-    awk '{ print $5 }' "$DIR/location" 2>/dev/null
-}
-
-sensor_dev() {
-    for d in /dev/v4l-subdev*; do
-        v4l2-ctl -d "$d" --get-ctrl analogue_gain >/dev/null 2>&1 && { echo "$d"; return; }
-    done
-}
-
-pin_gain() {
-    # with a manual day exposure rkipc should keep the gain low, but sometimes leaves it
-    # far too high (e.g. 1280 when day mode starts before sunrise): a white picture
-    g=$(day_gain)
-    case "$g" in '' | 0 | *[!0-9]*) return ;; esac
-    [ "$(current_mode)" = day ] || return
-    [ -n "$SENSOR" ] || SENSOR=$(sensor_dev)
-    [ -n "$SENSOR" ] || return
-    now=$(v4l2-ctl -d "$SENSOR" --get-ctrl analogue_gain 2>/dev/null | awk '{ print $2 }')
-    [ -n "$now" ] && [ "$now" != "$g" ] || return
-    v4l2-ctl -d "$SENSOR" --set-ctrl analogue_gain="$g" >/dev/null 2>&1 && log "day gain $now -> $g"
-}
-
-if [ "$1" = switch ]; then
-    case "$2" in
-        day | night) switch_to "$2"; sleep 10; pin_gain; exit 0 ;;
-        *) echo "Usage: $0 switch day|night"; exit 1 ;;
-    esac
-fi
-
-log "started"
-# after boot, wait until RkLunch.sh has copied the config and started rkipc
-i=0
-while ! pidof rkipc >/dev/null 2>&1 && [ $i -lt 120 ]; do sleep 1; i=$((i + 1)); done
-sleep 10
-
-next_sync=0
-ntp_failed=0
-expired=0
-while true; do
-    if [ "$(date +%s)" -ge "$next_sync" ]; then
-        if sync_clock; then
-            touch "$TIMEOK"
-            log "clock synced over NTP"
-            ntp_failed=0
-            next_sync=$(($(date +%s) + 21600))
-        else
-            [ $ntp_failed = 1 ] || log "NTP unavailable, retrying every minute"
-            ntp_failed=1
-            next_sync=0
-        fi
-    fi
-    if [ -f "$TIMEOK" ]; then
-        want=$(wanted_mode)
-        case "$want" in
-            night | day) ;;
-            end)
-                [ $expired = 1 ] || log "schedule has run out - run luckfox_meteor_setup.py again"
-                expired=1
-                want=day
-                ;;
-            *) want=day ;;
-        esac
-        if [ "$want" != "$(current_mode)" ]; then
-            switch_to "$want"
-            sleep 10
-        fi
-        echo "$want" >"$MODE"
-    fi
-    pin_gain
-    sleep 60
-done
-"""
-
-INIT_SCRIPT = r"""#!/bin/sh
-# Day/night switching for the meteor camera (luckfox_meteor_setup.py --daynight)
-PIDFILE=/var/run/meteorcam.pid
-case "$1" in
-    start)
-        start-stop-daemon -S -b -m -p $PIDFILE -x /bin/sh -- /oem/meteorcam/meteorcam.sh
-        ;;
-    stop)
-        start-stop-daemon -K -q -p $PIDFILE
-        rm -f $PIDFILE
-        ;;
-    restart)
-        "$0" stop
-        sleep 1
-        "$0" start
-        ;;
-    *)
-        echo "Usage: $0 {start|stop|restart}"
-        exit 1
-        ;;
-esac
-exit 0
-"""
 
 
 # --------------------------------------------------------------------------
@@ -298,6 +135,8 @@ def ini_set(lines, section, key, value):
 # On-screen display: rkipc places text in a 704x480 "normalized" screen, whatever the
 # resolution, and its font is fixed-width (about 0.29 units per character per size unit).
 OSD_SIZE = 24
+OSD_COLOR_NIGHT = "ffffff"      # white text on the night sky
+OSD_COLOR_DAY = "0033cc"        # dark blue by day: white is unreadable on sunlit buildings
 OSD_X, OSD_Y, OSD_CHAR = 16, 450, 0.2875 * OSD_SIZE
 
 
@@ -311,7 +150,7 @@ def osd_settings(args):
     s = [("osd.common", "enable_osd", "1"),
          ("osd.common", "font_size", str(OSD_SIZE)),
          ("osd.common", "font_color_mode", "customize"),
-         ("osd.common", "font_color", "ffffff"),
+         ("osd.common", "font_color", OSD_COLOR_NIGHT),
          ("osd.0", "enabled", "1" if args.station else "0")]
     if args.station:
         s += [("osd.0", "display_text", args.station),
@@ -407,12 +246,12 @@ def day_settings(args):
     then picks a gain at start and keeps it, sometimes far too high, so the board script
     pins it (--day-gain)."""
     day = {"exposure_time": args.day_exposure, "night_to_day": "day",
-           "ircut_filter_action": "day"}
+           "ircut_filter_action": "day", "font_color": OSD_COLOR_DAY}
     if args.day_exposure == "auto":
         # factory auto-exposure (exposure_time is then not used)
         day = {"exposure_mode": "auto", "gain_mode": "auto", "exposure_time": "1/6",
                "exposure_gain": "1", "night_to_day": "day", "ircut_filter_action": "day",
-               "over_exposure_suppress": "open"}
+               "over_exposure_suppress": "open", "font_color": OSD_COLOR_DAY}
     return [(sec, key, day.get(key, val)) for sec, key, val in meteor_settings(args)]
 
 
@@ -658,12 +497,12 @@ exit 0
 
     def daynight_install(self, day_text, night_text, sched_text, location):
         self.run("mkdir -p %s" % DAYNIGHT_DIR)
-        self.write(DAYNIGHT_DIR + "/meteorcam.sh", BOARD_SCRIPT)
+        self.write(DAYNIGHT_DIR + "/meteorcam.sh", board_file("meteorcam.sh"))
         self.write(DAYNIGHT_DIR + "/day.ini", day_text)
         self.write(DAYNIGHT_DIR + "/night.ini", night_text)
         self.write(DAYNIGHT_DIR + "/schedule.txt", sched_text)
         self.write(DAYNIGHT_DIR + "/location", "%.6f %.6f %.2f %s %d\n" % location)
-        self.write(DAYNIGHT_INIT, INIT_SCRIPT)
+        self.write(DAYNIGHT_INIT, board_file("S98meteorcam"))
         self.run("chmod 755 %s %s/meteorcam.sh" % (DAYNIGHT_INIT, DAYNIGHT_DIR))
 
     def daynight_uninstall(self):
