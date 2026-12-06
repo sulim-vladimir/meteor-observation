@@ -398,28 +398,28 @@ def score_worker():
 # --------------------------------------------------------------------------
 
 CSS = """
-body{background:#0d1117;color:#d6dbe1;font:15px/1.4 system-ui,sans-serif;margin:0}
+body{background:#181d25;color:#d6dbe1;font:15px/1.4 system-ui,sans-serif;margin:0}
 a{color:#7fb4ff;text-decoration:none} a:hover{text-decoration:underline}
-header{padding:12px 18px;background:#161b22;border-bottom:1px solid #30363d;display:flex;
+header{padding:12px 18px;background:#212731;border-bottom:1px solid #3b434e;display:flex;
  flex-wrap:wrap;gap:8px 18px;align-items:baseline}
 header h1{font-size:18px;margin:0;font-weight:600} header .sub{color:#8b949e}
 nav{padding:10px 18px;display:flex;flex-wrap:wrap;gap:6px}
-nav a{padding:3px 10px;border:1px solid #30363d;border-radius:14px;color:#c9d1d9}
+nav a{padding:3px 10px;border:1px solid #3b434e;border-radius:14px;color:#c9d1d9}
 nav a.on{background:#1f6feb;border-color:#1f6feb;color:#fff}
 nav a.on .muted{color:#e6efff}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px;padding:6px 18px 30px}
-.card{background:#161b22;border:1px solid #30363d;border-radius:8px;overflow:hidden;color:inherit}
+.card{background:#212731;border:1px solid #3b434e;border-radius:8px;overflow:hidden;color:inherit}
 .card:hover{border-color:#58a6ff;text-decoration:none}
 .card img{width:100%;display:block;aspect-ratio:16/9;object-fit:cover;background:#000}
 .card .t{padding:6px 9px;display:flex;justify-content:space-between;gap:6px;font-size:13px}
 .muted{color:#8b949e}
-.b{display:inline-block;padding:0 7px;border-radius:9px;font-size:12px;background:#30363d}
+.b{display:inline-block;padding:0 7px;border-radius:9px;font-size:12px;background:#3b434e}
 .b.meteor{background:#238636;color:#fff} .b.false{background:#6e3630;color:#fff}
 .b.likely{background:#9e6a03;color:#fff}
 .wrap{padding:12px 18px;max-width:1300px}
 video,.big{width:100%;max-width:1280px;background:#000;border-radius:6px;display:block}
 table{border-collapse:collapse;margin:10px 0} td{padding:2px 14px 2px 0;vertical-align:top}
-button,a.btn{font:inherit;padding:6px 14px;border-radius:6px;border:1px solid #30363d;background:#21262d;
+button,a.btn{font:inherit;padding:6px 14px;border-radius:6px;border:1px solid #3b434e;background:#2b323c;
  color:#d6dbe1;cursor:pointer;margin:4px 6px 4px 0;display:inline-block;text-decoration:none;line-height:1.4}
 button:hover,a.btn:hover{border-color:#8b949e;text-decoration:none}
 a.btn.off{opacity:.35;pointer-events:none}
@@ -430,14 +430,14 @@ button.false{background:#6e3630;border-color:#6e3630;color:#fff}
 .empty{padding:30px 18px;color:#8b949e}
 h2{font-size:16px;margin:22px 0 8px;font-weight:600}
 .tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:10px}
-.tile{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:8px 12px}
+.tile{background:#212731;border:1px solid #3b434e;border-radius:8px;padding:8px 12px}
 .tile .k{color:#8b949e;font-size:13px} .tile .v{font-size:18px;margin-top:2px}
-figure.chart{margin:10px 0 16px;background:#161b22;border:1px solid #30363d;border-radius:8px;padding:10px 12px}
+figure.chart{margin:10px 0 16px;background:#212731;border:1px solid #3b434e;border-radius:8px;padding:10px 12px}
 figure.chart figcaption{margin-bottom:6px}
 .plot{position:relative} .plot svg{width:100%;height:auto;display:block}
-.tip{position:absolute;background:#0d1117;border:1px solid #30363d;border-radius:6px;padding:3px 8px;
+.tip{position:absolute;background:#181d25;border:1px solid #3b434e;border-radius:6px;padding:3px 8px;
  font-size:13px;white-space:nowrap;pointer-events:none}
-pre{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:10px;overflow-x:auto;font-size:13px}
+pre{background:#212731;border:1px solid #3b434e;border-radius:8px;padding:10px;overflow-x:auto;font-size:13px}
 """
 
 JS = """
@@ -763,7 +763,7 @@ def svg_history(rows, idx, title, unit, fmt):
         if r[1] == "night" and band is None:
             band = r[0]
         elif r[1] != "night" and band is not None:
-            out.append("<rect x='%.1f' y='%d' width='%.1f' height='%d' fill='#21262d'/>"
+            out.append("<rect x='%.1f' y='%d' width='%.1f' height='%d' fill='#2b323c'/>"
                        % (X(band), T, max(1.0, X(min(r[0], now)) - X(band)), H - T - B))
             band = None
     # grid: decades (and 2, 5 between them)
@@ -773,7 +773,7 @@ def svg_history(rows, idx, title, unit, fmt):
             v = d * k
             if lo <= v <= hi * 1.0001:
                 y = Y(v)
-                out.append("<line x1='%d' x2='%d' y1='%.1f' y2='%.1f' stroke='#30363d' stroke-width='%s'/>"
+                out.append("<line x1='%d' x2='%d' y1='%.1f' y2='%.1f' stroke='#3b434e' stroke-width='%s'/>"
                            % (L, W - R, y, y, "1" if k == 1 else "0.5"))
                 out.append("<text x='%d' y='%.1f' fill='#8b949e' font-size='12' text-anchor='end' "
                            "dominant-baseline='middle'>%s</text>" % (L - 6, y, fmt(v)))
@@ -782,7 +782,7 @@ def svg_history(rows, idx, title, unit, fmt):
     first = (int(t0) // 10800 + 1) * 10800
     for t in range(first, int(now) + 1, 10800):
         x = X(t)
-        out.append("<line x1='%.1f' x2='%.1f' y1='%d' y2='%d' stroke='#30363d' stroke-width='0.5'/>"
+        out.append("<line x1='%.1f' x2='%.1f' y1='%d' y2='%d' stroke='#3b434e' stroke-width='0.5'/>"
                    % (x, x, T, H - B))
         out.append("<text x='%.1f' y='%d' fill='#8b949e' font-size='12' text-anchor='middle'>%s</text>"
                    % (x, H - 8, datetime.datetime.fromtimestamp(t).strftime("%H:%M")))
@@ -799,7 +799,7 @@ def svg_history(rows, idx, title, unit, fmt):
         out.append("<polyline fill='none' stroke='#338ced' stroke-width='2' stroke-linejoin='round' "
                    "stroke-linecap='round' points='%s'/>" % " ".join(seg))
     out.append("<line class='xh' x1='0' x2='0' y1='%d' y2='%d' stroke='#8b949e' stroke-width='1' "
-               "visibility='hidden'/><circle class='dot' r='5' fill='#338ced' stroke='#161b22' "
+               "visibility='hidden'/><circle class='dot' r='5' fill='#338ced' stroke='#212731' "
                "stroke-width='2' visibility='hidden'/>" % (T, H - B))
     out.append("<rect class='hit' x='%d' y='%d' width='%d' height='%d' fill='transparent'/></svg>"
                % (L, T, W - L - R, H - T - B))
