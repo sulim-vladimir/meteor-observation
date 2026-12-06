@@ -35,6 +35,7 @@ import collections
 import csv
 import datetime
 import glob
+import math
 import os
 import sys
 import threading
@@ -95,6 +96,25 @@ def is_colour(frame):
 # Frame sources
 # --------------------------------------------------------------------------
 
+STALL_WINDOW = 20.0             # seconds: with fewer than STALL_MIN_FPS frames per second over
+STALL_MIN_FPS = 2.0             # this window, the stream is treated as dead and reconnected
+
+
+def open_capture(url):
+    """Opens a stream; with timeouts where OpenCV supports them (4.6+), so a dead connection
+    does not block reading for ever."""
+    params = []
+    for name in ("CAP_PROP_OPEN_TIMEOUT_MSEC", "CAP_PROP_READ_TIMEOUT_MSEC"):
+        if hasattr(cv2, name):
+            params += [getattr(cv2, name), 10000]
+    if params:
+        try:
+            return cv2.VideoCapture(url, cv2.CAP_FFMPEG, params)
+        except (TypeError, cv2.error):
+            pass
+    return cv2.VideoCapture(url, cv2.CAP_FFMPEG)
+
+
 class StreamReader(threading.Thread):
     """Reads RTSP in a separate thread so that no delay builds up."""
 
@@ -108,7 +128,9 @@ class StreamReader(threading.Thread):
         self.running = True
         self.failed = False
         self.dropped = 0
-        self.cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
+        self.started = time.time()
+        self.arrivals = collections.deque(maxlen=2000)     # frame arrival times, for the watchdog
+        self.cap = open_capture(url)
         self.fps = 0.0
         if self.cap.isOpened():
             self.fps = self.cap.get(cv2.CAP_PROP_FPS) or 0.0
@@ -128,6 +150,7 @@ class StreamReader(threading.Thread):
                 time.sleep(0.05)
                 continue
             fails = 0
+            self.arrivals.append(time.time())
             if self.flip:
                 frame = cv2.rotate(frame, cv2.ROTATE_180)
             with self.cond:
@@ -149,6 +172,16 @@ class StreamReader(threading.Thread):
 
     def stop(self):
         self.running = False
+
+    def stalled(self):
+        """True if hardly any frames came recently. A dead connection (for example after the
+        computer slept) does not always end in an error: OpenCV may even hand over a stray
+        frame every 10 s, so the frame rate is checked rather than the time since the last one."""
+        now = time.time()
+        if now - self.started < STALL_WINDOW:
+            return False
+        recent = sum(1 for t in self.arrivals if t > now - STALL_WINDOW)
+        return recent < STALL_MIN_FPS * STALL_WINDOW
 
 
 def iter_video_files(path):
@@ -200,6 +233,7 @@ class MeteorDetector(object):
 
         self.bg = None
         self.noise = None
+        self.prev = None                # previous analysis frame, to find new light
         self.idx = 0
         self.active = None
         self.pending = []
@@ -219,6 +253,7 @@ class MeteorDetector(object):
         if self.bg is None:
             self.bg = f.copy()
             self.noise = np.full_like(f, 2.0)
+            self.prev = f
             self.idx += 1
             return
 
@@ -258,18 +293,20 @@ class MeteorDetector(object):
         np.maximum(self.noise, 0.5, out=self.noise)
 
         if self.idx < self.warmup:
+            self.prev = f
             self.idx += 1
             return
 
         active_frame = total >= self.a.min_pixels and not disturbance
         if active_frame:
             if self.active is None:
-                self.active = {"start": self.idx, "last": self.idx, "pts": [],
+                self.active = {"start": self.idx, "last": self.idx, "pts": [], "heads": [],
                                "stack": np.zeros_like(f), "reject": False}
             ev = self.active
             ev["last"] = self.idx
             cx, cy = cents[best]
             ev["pts"].append((self.idx, float(cx), float(cy)))
+            ev["heads"].append((self.idx, self.new_light(f, thr)))
             np.maximum(ev["stack"], diff * clean, out=ev["stack"])
             if self.idx - ev["start"] > self.max_frames:
                 ev["reject"] = True
@@ -288,7 +325,56 @@ class MeteorDetector(object):
                 self.pending.remove(ev)
                 self.save(ev)
 
+        self.prev = f
         self.idx += 1
+
+    def new_light(self, f, thr):
+        """Centres of the spots that got brighter since the previous frame: the moving head
+        of a meteor, not the trail it leaves behind."""
+        hits = ((f - self.prev) > thr).astype(np.uint8)
+        if self.mask is not None:
+            hits &= self.mask
+        n, _, stats, cents = cv2.connectedComponentsWithStats(hits, connectivity=8)
+        spots = [(int(stats[k, cv2.CC_STAT_AREA]), float(cents[k][0]), float(cents[k][1]))
+                 for k in range(1, n) if stats[k, cv2.CC_STAT_AREA] >= self.a.min_area]
+        spots.sort(reverse=True)
+        return [(x, y) for _, x, y in spots[:20]]
+
+    def steady_track(self, heads):
+        """The longest chain of spots, one per frame (a single missed frame is allowed), that
+        moves smoothly in a straight line. Flickering windows and noise do not form one."""
+        k = self.pw / 960.0
+        lo, hi = 1.0 * k, 60.0 * k              # px per frame at the analysis width
+        frames = dict(heads)
+        best = []
+        for i0 in sorted(frames):
+            for p in frames[i0]:
+                chain, step = [(i0, p[0], p[1])], None
+                while True:
+                    last, nxt = chain[-1], None
+                    for gap in (1, 2):
+                        cand = []
+                        for q in frames.get(last[0] + gap, ()):
+                            v = ((q[0] - last[1]) / gap, (q[1] - last[2]) / gap)
+                            d = math.hypot(*v)
+                            if not lo <= d <= hi:
+                                continue
+                            if step is not None:
+                                sd = math.hypot(*step)
+                                if (v[0] * step[0] + v[1] * step[1]) / (d * sd) < 0.9 or not 0.4 <= d / sd <= 2.5:
+                                    continue
+                            cand.append((d, q, v))
+                        if cand:
+                            d, q, v = min(cand)
+                            nxt = (last[0] + gap, q[0], q[1])
+                            break
+                    if nxt is None:
+                        break
+                    step = v
+                    chain.append(nxt)
+                if len(chain) > len(best):
+                    best = chain
+        return best
 
     def reset(self):
         """Start over (after day frames): save what there is and re-learn the background."""
@@ -310,9 +396,31 @@ class MeteorDetector(object):
 
     # ---- check whether it is a meteor ----
     def evaluate(self, ev):
-        pts = np.array(ev["pts"], dtype=np.float64)
-        if len(pts) < self.a.min_frames:
+        """Decides whether the event is saved. Two tests, and either is enough (unless
+        --strict): the original one on the brightest spot of each frame, and the steady-track
+        one on the moving head. The steady track also gives the true duration: the original
+        test counts the fading trail too."""
+        track = self.steady_track(ev.get("heads", []))
+        old = self.measure(ev["pts"], self.a.min_frames)
+        new = self.measure(track, self.a.min_track)
+        if new["ok"]:
+            res = new
+        elif old["ok"] and not self.a.strict:
+            res = old
+        else:
+            if self.a.verbose:
+                log("rejected: %s; steady track: %s" % (old["why"], new["why"]))
             return None
+        if self.a.verbose and not new["ok"]:
+            log("saved by the original test only (steady track: %s)" % new["why"])
+        res["track"] = len(track)
+        return res
+
+    def measure(self, pts, min_frames):
+        """Track length, speed and straightness of (frame, x, y) points, and whether they pass."""
+        if len(pts) < min_frames:
+            return {"ok": False, "why": "%d frames (need %d)" % (len(pts), min_frames)}
+        pts = np.array(pts, dtype=np.float64)
         t = pts[:, 0]
         xy = pts[:, 1:3]
         mean = xy.mean(axis=0)
@@ -337,16 +445,15 @@ class MeteorDetector(object):
               rms <= 2.5 + 0.08 * length and
               speed >= self.a.min_speed * k and
               corr >= 0.85)
+        why = "frames=%d length=%.0f speed=%.1f deviation=%.1f corr=%.2f" % (len(pts), length, speed, rms, corr)
         if not ok:
-            if self.a.verbose:
-                log("rejected: frames=%d length=%.0f speed=%.1f deviation=%.1f corr=%.2f"
-                    % (len(pts), length, speed, rms, corr))
-            return None
+            return {"ok": False, "why": why}
         i0, i1 = int(np.argmin(proj)), int(np.argmax(proj))
         if t[i0] > t[i1]:
             i0, i1 = i1, i0
-        return {"length": length / self.scale, "speed": speed / self.scale * self.fps,
-                "p0": xy[i0] / self.scale, "p1": xy[i1] / self.scale}
+        return {"ok": True, "why": why, "length": length / self.scale, "speed": speed / self.scale * self.fps,
+                "p0": xy[i0] / self.scale, "p1": xy[i1] / self.scale,
+                "nframes": len(pts), "duration": (t.max() - t.min() + 1) / float(self.fps)}
 
     # ---- saving ----
     def save(self, ev):
@@ -369,29 +476,50 @@ class MeteorDetector(object):
         p1 = tuple(int(v) for v in ev["p1"])
         cv2.circle(mark, p0, 12, (0, 255, 0), 1)
         cv2.circle(mark, p1, 12, (0, 0, 255), 1)
-        draw_label(mark, "%s  %.2f s" % (utc_label(ts0, self.a.station),
-                                        (ev["last"] - ev["start"] + 1) / float(self.fps)))
+        draw_label(mark, "%s  %.2f s" % (utc_label(ts0, self.a.station), ev["duration"]))
         cv2.imwrite(path + "_mark.jpg", mark, [cv2.IMWRITE_JPEG_QUALITY, 90])
 
         clip = write_clip(path, frames, self.fps)
 
-        duration = (ev["last"] - ev["start"] + 1) / float(self.fps)
+        duration = ev["duration"]               # while the meteor moved (not its fading trail)
         csv_path = os.path.join(self.out_dir, "meteors.csv")
+        upgrade_csv(csv_path)
         new = not os.path.exists(csv_path)
         with open(csv_path, "a", newline="", encoding="utf-8") as fh:
             w = csv.writer(fh)
             if new:
-                w.writerow(["utc_time", "local_time", "duration_s", "frames", "length_px",
-                            "speed_px_s", "x0", "y0", "x1", "y1", "image", "clip", "source"])
+                w.writerow(CSV_HEADER)
             w.writerow([dt.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
                         datetime.datetime.fromtimestamp(ts0).strftime("%Y-%m-%d %H:%M:%S"),
-                        "%.2f" % duration, len(core), "%.0f" % ev["length"],
+                        "%.2f" % duration, ev["nframes"], "%.0f" % ev["length"],
                         "%.0f" % ev["speed"], p0[0], p0[1], p1[0], p1[1],
                         os.path.basename(path + "_stack.jpg"),
-                        os.path.basename(clip) if clip else "", self.source_name])
+                        os.path.basename(clip) if clip else "", self.source_name, ev["track"]])
         self.found += 1
         log("METEOR #%d: %s UTC, %.2f s, length %.0f px -> %s_stack.jpg"
             % (self.found, dt.strftime("%H:%M:%S"), duration, ev["length"], base))
+
+
+CSV_HEADER = ["utc_time", "local_time", "duration_s", "frames", "length_px", "speed_px_s",
+              "x0", "y0", "x1", "y1", "image", "clip", "source", "track_frames"]
+
+
+def upgrade_csv(path):
+    """Adds the track_frames column to a meteors.csv written by an older version."""
+    try:
+        with open(path, newline="", encoding="utf-8") as fh:
+            rows = list(csv.reader(fh))
+    except OSError:
+        return
+    if not rows or rows[0] == CSV_HEADER:
+        return
+    tmp = path + ".tmp"
+    with open(tmp, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(CSV_HEADER)
+        for r in rows[1:]:
+            w.writerow((r + [""] * len(CSV_HEADER))[:len(CSV_HEADER)])
+    os.replace(tmp, path)
 
 
 def write_clip(path, frames, fps):
@@ -589,10 +717,15 @@ def run_stream(args, out_dir):
         try:
             while in_window(args.start, args.stop):
                 item = reader.get(5)
-                if item is None:
+                if item is None or n % 100 == 0:
                     if reader.failed or not reader.is_alive():
                         log("The stream dropped, reconnecting...")
                         break
+                    if reader.stalled():
+                        # e.g. after the computer slept: the connection looks open but is dead
+                        log("Almost no frames for %.0f s, reconnecting..." % STALL_WINDOW)
+                        break
+                if item is None:
                     continue
                 n += 1
                 if args.day_pause and n % check_every == 0 and is_colour(item[1]):
@@ -645,7 +778,13 @@ def main():
     p.add_argument("--min-pixels", type=int, default=4, help="min. bright pixels in a frame")
     p.add_argument("--max-fraction", type=float, default=0.02,
                    help="if more than this share of the frame changed, it is not a meteor (clouds, headlights)")
-    p.add_argument("--min-frames", type=int, default=3, help="min. duration, frames")
+    p.add_argument("--min-frames", type=int, default=3, help="min. duration, frames (original test)")
+    p.add_argument("--min-track", type=int, default=5,
+                   help="min. frames of steady straight motion of one spot (steady-track test, "
+                        "default 5 = 0.2 s at 25 fps)")
+    p.add_argument("--strict", action="store_true",
+                   help="save only events that pass the steady-track test (fewer false detections; "
+                        "by default an event passing either test is saved)")
     p.add_argument("--max-duration", type=float, default=4.0, help="max. duration, s")
     p.add_argument("--min-length", type=float, default=15.0,
                    help="min. track length, px (for an analysis width of 960)")

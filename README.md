@@ -19,6 +19,7 @@ Both scripts run on Windows 7 or later and on Linux, with Python 3.8 or later.
 - [Detecting meteors](#detecting-meteors-meteor_detectpy)
 - [Tuning the detector](#tuning-the-detector)
 - [Taking pictures regularly](#taking-pictures-regularly-snapshotspy)
+- [Browsing detections in a web browser](#browsing-detections-in-a-web-browser-web_serverpy)
 - [Troubleshooting](#troubleshooting)
 
 ## Requirements
@@ -167,10 +168,13 @@ The setup script prints the upcoming switch times so you can check them. To chan
 
 1. For every pixel, the script keeps track of the background brightness and the noise level.
 2. Pixels that suddenly become brighter than the background are grouped into an "event".
-3. An event counts as a meteor if the bright spot:
-   - moves along a straight line,
-   - moves fast enough,
-   - and lasts between 3 frames and a few seconds.
+3. Two tests then decide whether the event is saved; by default, passing either one is enough:
+   - **The original test** follows the brightest spot in each frame. It passes if the spot moves along a straight line, fast enough, and the event lasts between 3 frames and a few seconds.
+   - **The steady-track test** follows only the *new* light in each frame: the moving head of a meteor, not the glowing trail it can leave behind. It passes if one spot moves smoothly in a straight line for at least 5 frames, with no sudden jumps or turns. Flickering lit windows and noise don't do that.
+
+   The two tests catch different things. On the night of 5 December 2026, the original test let through dozens of flickering windows and nearly missed the one real meteor (its fading trail made the track look less straight), while the steady-track test found the meteor and rejected everything else. `--strict` saves only what passes the steady-track test; it gives far fewer false detections, but use it only once you trust it on your own sky.
+
+The steady-track test also measures how long the meteor itself was moving, so the duration in `meteors.csv` and on `*_mark.jpg` doesn't include the trail. The `track_frames` column says how many frames of steady motion were found: a high number means a real moving object, 0–4 means the event was saved only by the original test.
 
 Planes and satellites are slower and last longer, and twinkling stars do not move in a straight line, so these are rejected. If a large part of the frame changes at once (clouds, car headlights, a flash), the frame is ignored.
 
@@ -199,7 +203,7 @@ python meteor_detect.py --source rtsp://192.168.1.50/live/0
 python meteor_detect.py --show                           # also show a window with detected pixels in red
 ```
 
-The script reconnects on its own if the stream drops, for example when the camera switches between day and night mode. Every 10 minutes it prints how many meteors it has found so far. Press `Ctrl+C` to stop.
+The script reconnects on its own if the stream drops, for example when the camera switches between day and night mode. It also reconnects if almost no frames arrive for 20 seconds, which is what happens after the computer wakes from sleep. It can't observe while the computer sleeps, though: on a laptop, start it with `systemd-inhibit --what=handle-lid-switch:sleep python meteor_detect.py` so that closing the lid doesn't put it to sleep (Linux). Every 10 minutes it prints how many meteors it has found so far. Press `Ctrl+C` to stop.
 
 **Files: check recorded video**
 
@@ -219,7 +223,7 @@ Everything is saved to the `--out` folder, which is `meteors/` by default. Each 
 | `*_stack.jpg` | All frames of the event combined, keeping the brightest value of each pixel |
 | `*_mark.jpg` | The same image with the start (green circle) and end (red circle) of the track marked, plus the UTC time and duration in the top-left corner |
 | `*.mp4` (or `*.avi`) | A clip from 1.5 s before the meteor to 1 s after it. The date and time come from the camera's overlay. |
-| `meteors.csv` | One row per meteor: UTC and local time, duration, number of frames, track length and speed in pixels, start and end coordinates, file names and source |
+| `meteors.csv` | One row per meteor: UTC and local time, duration, number of frames, track length and speed in pixels, start and end coordinates, file names, source and `track_frames` (frames of steady motion) |
 
 ### General options
 
@@ -251,7 +255,9 @@ Run with `-v` to see why events were rejected, and with `--show` to see which pi
 | `--min-area` | `2` | The smallest spot size, in pixels |
 | `--min-pixels` | `4` | The smallest number of bright pixels in a frame |
 | `--max-fraction` | `0.02` | If more than this share of the frame changes, the frame is ignored (clouds, headlights) |
-| `--min-frames` | `3` | The shortest event, in frames |
+| `--min-frames` | `3` | The shortest event, in frames (original test) |
+| `--min-track` | `5` | The fewest frames of steady straight motion (steady-track test) |
+| `--strict` | | Save only events that pass the steady-track test |
 | `--max-duration` | `4.0` | The longest event, in seconds |
 | `--min-length` | `15` | The shortest track, in pixels |
 | `--min-speed` | `1.5` | The lowest speed, in pixels per frame |
@@ -260,7 +266,7 @@ Run with `-v` to see why events were rejected, and with `--show` to see which pi
 **Common adjustments**
 
 - **Faint meteors are missed:** try `--sigma 4 --min-bright 6`.
-- **Too many false detections:** raise `--sigma`, and use `--mask` to hide trees, lamps and anything that moves.
+- **Too many false detections:** check the `track_frames` column (or the steady track score in the web page). If your real meteors all have high values, use `--strict`. Also raise `--sigma`, and use `--mask` to hide trees, lamps and anything that moves.
 - **Planes are detected as meteors:** lower `--max-duration` or raise `--min-speed`.
 
 ## Taking pictures regularly (`snapshots.py`)
@@ -291,6 +297,36 @@ The pictures show the camera's own date and time overlay. Pictures are saved as 
 | `--source` | `rtsp://192.168.0.106/live/0` | Stream address |
 
 At 1280×720, a picture is roughly 60–300 KB depending on the scene, so one a minute is about 85–430 MB a day. `--keep-days` stops the folder growing for ever.
+
+## Browsing detections in a web browser (`web_server.py`)
+
+`web_server.py` serves a page for reviewing what the detector saved. It uses the same packages as the detector, plus [ffmpeg](https://ffmpeg.org/) to make the clips playable in a browser (`sudo apt install ffmpeg` on Ubuntu). It can run at the same time as the detector.
+
+```bash
+python web_server.py                  # then open http://localhost:8080
+python web_server.py --readonly       # view only: no marking or deleting
+```
+
+When it starts, it also prints the address to open from a phone or another computer on your network.
+
+- **The list** groups detections by night, newest first. You can filter by *Not reviewed*, *Likely meteors*, *Meteors* and *Not meteors*.
+- **Each detection** has a page with the clip, the marked picture and the data. Mark it with **M** (meteor) or **F** (not a meteor); the page then moves on to the next one, so reviewing a night is quick. **U** clears the mark, **Del** deletes, and the arrow keys go to the previous or next detection.
+- **Steady track score:** for each clip, the server counts the most frames in a row in which one spot moves smoothly in a straight line. Real objects score high: the meteor of 5 December 2026 scored 24, while flickering windows and noise score 0–3. *Likely meteors* shows clips with 8 or more.
+- **Deleting** moves the files to `meteors/trash/`, so a mistake can be undone by moving them back. *Delete all 'not a meteor'* does this for every detection of the night marked as not a meteor.
+- **Live view** shows a fresh picture from the camera, refreshed every 30 s.
+
+The marks are kept in `meteors/labels.json`. Converted videos, thumbnails and scores are kept in `meteors/.web/`; that folder is safe to delete, and the server makes them again.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--dir` | `meteors` | Folder with the detections |
+| `--port` | `8080` | Port |
+| `--host` | `0.0.0.0` | Address to listen on. The default accepts connections from your whole network; `127.0.0.1` allows this computer only. |
+| `--readonly` | | View only: no marking or deleting |
+| `--no-scores` | | Don't compute the steady track score |
+| `--source` | `rtsp://192.168.0.106/live/0` | Camera stream for the live view |
+
+The server has no password. Anyone on your network can open it and, without `--readonly`, mark and delete detections. Don't make it reachable from the internet.
 
 ## Troubleshooting
 
