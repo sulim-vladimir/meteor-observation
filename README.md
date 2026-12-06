@@ -237,19 +237,22 @@ systemd-inhibit --what=handle-lid-switch:sleep --why="Meteor detector" python me
 
 Check that it works with `systemd-inhibit --list` in another terminal: the detector should be listed.
 
-**Linux, permanently.** Edit `/etc/systemd/logind.conf` (with `sudo`) and set these lines, removing the `#` in front of them:
+**Linux, permanently.** Run `sudo nano /etc/systemd/logind.conf`, remove the `#` in front of these lines and set them to `ignore`, then reboot:
 
 ```ini
 HandleLidSwitch=ignore
 HandleLidSwitchExternalPower=ignore
+HandleLidSwitchDocked=ignore
 ```
 
-Then reboot. On Ubuntu, also turn off *Settings → Power → Automatic Suspend* (or run `gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type 'nothing'`), so that the laptop doesn't sleep when idle either.
+On Ubuntu, also turn off *Settings → Power → Automatic Suspend*, so that the laptop doesn't sleep when idle either.
 
-**Windows.** In *Control Panel → Power Options → Choose what closing the lid does*, set *When I close the lid* to *Do nothing* for *Plugged in*. Also set the computer to never sleep when plugged in, in *Change when the computer sleeps*, or from the command line:
+**Windows.** In *Power Options*, set *When I close the lid* to *Do nothing* and sleep to *Never* (when plugged in). Or from the command line:
 
 ```bat
+powercfg /setacvalueindex scheme_current sub_buttons lidaction 0
 powercfg /change standby-timeout-ac 0
+powercfg /setactive scheme_current
 ```
 
 Keep the laptop plugged in overnight; on battery it may still sleep when the battery runs low.
