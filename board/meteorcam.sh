@@ -9,6 +9,8 @@
 #
 #   meteorcam.sh               - main loop (started by /etc/init.d/S98meteorcam)
 #   meteorcam.sh switch day    - switch by hand (the loop goes back to the schedule within a minute)
+#   meteorcam.sh load FILE     - restart rkipc with another config, e.g. to try settings from the
+#                                web page; the next switch (or "switch") brings back the profile
 
 DIR=${METEORCAM_DIR:-/oem/meteorcam}
 INI=/userdata/rkipc.ini
@@ -64,13 +66,17 @@ start_rkipc() {
 
 switch_to() {
     log "switching to $1"
+    restart_with "$DIR/$1.ini"
+}
+
+restart_with() {
     # rkipc writes its settings to $INI when it exits, so stop it first
     killall rkipc 2>/dev/null
     i=0
     while pidof rkipc >/dev/null 2>&1 && [ $i -lt 20 ]; do sleep 1; i=$((i + 1)); done
     pidof rkipc >/dev/null 2>&1 && killall -9 rkipc 2>/dev/null
     sleep 1
-    cp -f "$DIR/$1.ini" "$INI.tmp" && mv -f "$INI.tmp" "$INI" && sync
+    cp -f "$1" "$INI.tmp" && mv -f "$INI.tmp" "$INI" && sync
     start_rkipc
     i=0
     while ! pidof rkipc >/dev/null 2>&1 && [ $i -lt 20 ]; do sleep 1; i=$((i + 1)); done
@@ -99,6 +105,15 @@ pin_gain() {
     [ -n "$now" ] && [ "$now" != "$g" ] || return
     v4l2-ctl -d "$SENSOR" --set-ctrl analogue_gain="$g" >/dev/null 2>&1 && log "day gain $now -> $g"
 }
+
+if [ "$1" = load ]; then
+    [ -f "$2" ] || { echo "No such file: $2"; exit 1; }
+    log "trying settings from $2"
+    restart_with "$2"
+    sleep 10
+    pin_gain
+    exit 0
+fi
 
 if [ "$1" = switch ]; then
     case "$2" in

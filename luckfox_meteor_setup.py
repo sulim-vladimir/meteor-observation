@@ -238,6 +238,27 @@ def meteor_settings(args):
     return s
 
 
+TUNING = {"sharpness": ("isp.0.adjustment", "sharpness"),
+          "spatial_nr": ("isp.0.enhancement", "spatial_denoise_level"),
+          "temporal_nr": ("isp.0.enhancement", "temporal_denoise_level")}
+DEFAULT_TUNING = 50                                  # factory value of all three
+
+
+def resolve_tuning(args, night_ini, day_ini):
+    """Sharpness and noise reduction: an option applies to both profiles; without it each
+    profile keeps its current value on the board (the web page can change them), or 50."""
+    for name, (sec, key) in TUNING.items():
+        given = getattr(args, name)
+        for prefix, text in (("", night_ini), ("day_", day_ini)):
+            value = given
+            if value is None:
+                try:
+                    value = int(ini_get(text, sec, key)) if text else DEFAULT_TUNING
+                except (TypeError, ValueError):
+                    value = DEFAULT_TUNING
+            setattr(args, prefix + name, value)
+
+
 def day_settings(args):
     """Day profile: everything as in the night one, but in colour and with a short exposure.
     The factory auto-exposure (exposure_mode = auto) never goes below 1/100 s: rkipc only
@@ -252,6 +273,9 @@ def day_settings(args):
         day = {"exposure_mode": "auto", "gain_mode": "auto", "exposure_time": "1/6",
                "exposure_gain": "1", "night_to_day": "day", "ircut_filter_action": "day",
                "over_exposure_suppress": "open", "font_color": OSD_COLOR_DAY}
+    # sharpness and noise reduction can differ by day (set in the web page)
+    for name, (sec, key) in TUNING.items():
+        day[key] = str(getattr(args, "day_" + name, getattr(args, name)))
     return [(sec, key, day.get(key, val)) for sec, key, val in meteor_settings(args)]
 
 
@@ -620,14 +644,15 @@ def main():
                    choices=["2304x1296", "1920x1080", "1280x720"],
                    help="resolution of the main stream (default 1280x720: easier on the PC, "
                         "less noise per pixel)")
-    p.add_argument("--sharpness", type=int, default=50,
-                   help="sharpening 0..100 (default 50 = factory; 0 = off)")
-    p.add_argument("--spatial-nr", type=int, default=50,
+    p.add_argument("--sharpness", type=int,
+                   help="sharpening 0..100 (0 = off; 50 = factory). Without this option, each "
+                        "profile keeps its current value (for example one set in the web page)")
+    p.add_argument("--spatial-nr", type=int,
                    help="spatial noise reduction 0..100 (50 = factory). Higher - less "
-                        "grain, but slightly softer")
-    p.add_argument("--temporal-nr", type=int, default=50,
+                        "grain, but slightly softer. Kept like --sharpness")
+    p.add_argument("--temporal-nr", type=int,
                    help="temporal noise reduction 0..100 (50 = factory). Higher - less noise, "
-                        "but faint fast meteors get dimmer")
+                        "but faint fast meteors get dimmer and leave a trail. Kept like --sharpness")
     p.add_argument("--station",
                    help="station name shown before the date and time on the video, e.g. UA0005 "
                         "(kept from the board's config if not given; --station \"\" removes it)")
@@ -673,7 +698,7 @@ def main():
     if not 1 <= args.gain <= 100:
         p.error("--gain must be between 1 and 100")
     for name in ("sharpness", "spatial_nr", "temporal_nr"):
-        if not 0 <= getattr(args, name) <= 100:
+        if getattr(args, name) is not None and not 0 <= getattr(args, name) <= 100:
             p.error("--%s must be between 0 and 100" % name.replace("_", "-"))
     if (args.lat is None) != (args.lon is None):
         p.error("--lat and --lon must be given together")
@@ -763,6 +788,11 @@ def main():
                 args.station = ini_get(current_cfg, "osd.0", "display_text") or ""
             else:
                 args.station = ""
+        # profiles already on the board: their sharpness and noise reduction are kept
+        old_night = board.read(DAYNIGHT_DIR + "/night.ini") if board.exists(DAYNIGHT_DIR + "/night.ini") \
+            else board.read(factory)
+        old_day = board.read(DAYNIGHT_DIR + "/day.ini") if board.exists(DAYNIGHT_DIR + "/day.ini") else old_night
+        resolve_tuning(args, old_night, old_day)
         night_text = build_ini(original, meteor_settings(args))
         day_text = build_ini(original, day_settings(args))
         # after boot the board uses the factory config; with day/night switching this

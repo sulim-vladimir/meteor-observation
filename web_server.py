@@ -437,6 +437,11 @@ figure.chart figcaption{margin-bottom:6px}
 .plot{position:relative} .plot svg{width:100%;height:auto;display:block}
 .tip{position:absolute;background:#181d25;border:1px solid #3b434e;border-radius:6px;padding:3px 8px;
  font-size:13px;white-space:nowrap;pointer-events:none}
+table.tune td,table.tune th{padding:4px 14px 4px 0;text-align:left;font-weight:normal}
+table.tune th{color:#8b949e} .small{font-size:12px}
+input[type=number]{width:80px;font:inherit;padding:4px 6px;border-radius:6px;border:1px solid #3b434e;
+ background:#181d25;color:#d6dbe1}
+button:disabled{opacity:.5;cursor:wait}
 pre{background:#212731;border:1px solid #3b434e;border-radius:8px;padding:10px;overflow-x:auto;font-size:13px}
 """
 
@@ -606,6 +611,14 @@ echo @@location; cat /oem/meteorcam/location 2>/dev/null
 echo @@next; awk -v now="$(date +%s)" '$1 > now { print; n++ } n == 4 { exit }' /oem/meteorcam/schedule.txt 2>/dev/null
 echo @@log; tail -n 15 /tmp/meteorcam.log 2>/dev/null
 echo @@mem; free | awk 'NR == 2 { print $4 }'
+echo @@tuning
+for f in night day; do
+    printf '%s ' "$f"
+    awk -F= '/^\[isp\.0\.adjustment\]/ { s = 1; next } /^\[isp\.0\.enhancement\]/ { s = 2; next } /^\[/ { s = 0 }
+             { gsub(/ /, "", $1); gsub(/ /, "", $2) }
+             s == 1 && $1 == "sharpness" { a = $2 } s == 2 && $1 == "spatial_denoise_level" { b = $2 }
+             s == 2 && $1 == "temporal_denoise_level" { c = $2 } END { print a, b, c }' "/oem/meteorcam/$f.ini" 2>/dev/null
+done
 echo @@ini; cat /userdata/rkipc.ini
 """
 
@@ -664,6 +677,15 @@ def read_camera():
         st["free_kb"] = int(one("mem"))
     except ValueError:
         st["free_kb"] = None
+    tun = {}
+    for line in parts.get("tuning", []):
+        f = line.split()
+        if len(f) == 4:
+            tun[f[0]] = f[1:]
+    en = ini.get("isp.0.enhancement", {})
+    tun["now"] = [adj.get("sharpness", "?"), en.get("spatial_denoise_level", "?"),
+                  en.get("temporal_denoise_level", "?")]
+    st["tuning"] = tun
     if "exposure" in sensor and "analogue_gain" in sensor:
         line_s = 1.0 / (fps * (SENSOR_ROWS + sensor.get("vertical_blanking", 336)))
         st["exposure_ms"] = sensor["exposure"] * line_s * 1000.0
@@ -910,6 +932,141 @@ def camera_section():
     out.append("<h2>Switching log</h2><pre>%s</pre>" % html.escape("\n".join(st["log"][-15:])))
     return "".join(out)
 
+TUNE_KEYS = (("sharpness", "Sharpness", "0 = off, 50 = factory"),
+             ("spatial_denoise_level", "Spatial noise reduction", "within one frame: less grain, softer"),
+             ("temporal_denoise_level", "Temporal noise reduction",
+              "across frames: less noise, but dims fast meteors and leaves a trail"))
+BOARD_SCRIPT = "/oem/meteorcam/meteorcam.sh"
+
+
+def board_ssh():
+    import paramiko
+    c = paramiko.SSHClient()
+    c.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    c.connect(ARGS.board, username=ARGS.board_user, password=ARGS.board_password, timeout=8,
+              banner_timeout=8, auth_timeout=8, look_for_keys=False, allow_agent=False)
+    return c
+
+
+def board_run(c, cmd, timeout=90):
+    _, o, e = c.exec_command(cmd, timeout=timeout)
+    out = o.read().decode("utf-8", errors="replace") + e.read().decode("utf-8", errors="replace")
+    return o.channel.recv_exit_status(), out
+
+
+def set_tuning(text, values):
+    """Sets sharpness and noise reduction in every [isp.N.adjustment/enhancement] section."""
+    out, sec = [], None
+    for line in text.split("\n"):
+        st = line.strip()
+        if st.startswith("[") and st.endswith("]"):
+            sec = st[1:-1]
+        elif sec and re.fullmatch(r"isp\.\d+\.(adjustment|enhancement)", sec):
+            m = re.match(r"^(\s*)([A-Za-z_]+)(\s*=\s*)([^;]*?)(\s*;.*)?$", line)
+            if m and m.group(2) in values:
+                line = m.group(1) + m.group(2) + m.group(3) + values[m.group(2)] + (m.group(5) or "")
+        out.append(line)
+    return "\n".join(out)
+
+
+def board_edit(c, path, values):
+    sftp = c.open_sftp()
+    try:
+        with sftp.open(path) as fh:
+            text = fh.read().decode("utf-8")
+        new = set_tuning(text, values)
+        with sftp.open(path + ".tmp", "w") as fh:
+            fh.write(new.encode("utf-8"))
+    finally:
+        sftp.close()
+    rc, out = board_run(c, "mv -f '%s.tmp' '%s' && sync" % (path, path))
+    if rc != 0:
+        raise RuntimeError("could not write %s: %s" % (path, out.strip()))
+
+
+def tune(action, values):
+    """Try values now, keep them in a profile, or go back to the saved profile."""
+    c = board_ssh()
+    try:
+        mode = board_run(c, "cat /tmp/meteorcam.mode 2>/dev/null")[1].strip() or "day"
+        if action == "try":
+            board_run(c, "cp -f /userdata/rkipc.ini /tmp/meteorcam_try.ini")
+            board_edit(c, "/tmp/meteorcam_try.ini", values)
+            rc, out = board_run(c, "sh %s load /tmp/meteorcam_try.ini" % BOARD_SCRIPT)
+            msg = ("Trying them now (camera in %s mode). They last until the next day/night switch "
+                   "unless you keep them." % mode)
+        elif action in ("keep_night", "keep_day"):
+            prof = action[5:]
+            board_edit(c, "/oem/meteorcam/%s.ini" % prof, values)
+            if prof == "day":
+                # the board boots with the day profile from the factory config file
+                rc, factory = board_run(c, "readlink -f /tmp/rkipc-factory-config.ini 2>/dev/null")
+                factory = factory.strip() or "/oem/usr/share/rkipc-300w.ini"
+                board_edit(c, factory, values)
+            msg = "Saved in the %s profile." % prof
+            if prof == mode:
+                board_run(c, "sh %s switch %s" % (BOARD_SCRIPT, prof))
+                msg += " The camera now uses them."
+            else:
+                msg += " The camera uses them from the next switch to %s." % prof
+        elif action == "revert":
+            board_run(c, "sh %s switch %s" % (BOARD_SCRIPT, mode))
+            msg = "Back to the saved %s profile." % mode
+        else:
+            raise ValueError("unknown action")
+    finally:
+        c.close()
+    with CAMERA["lock"]:
+        CAMERA["t"] = 0.0           # read the status again
+    return msg
+
+
+def tuning_panel():
+    st, err = camera_status()
+    if st is None or ARGS.readonly:
+        return ""
+    t = st.get("tuning", {})
+    col = lambda k, i: html.escape(str((t.get(k) or ["?"] * 3)[i]))
+    rows = "".join(
+        "<tr><td>%s<div class='muted small'>%s</div></td><td>%s</td><td>%s</td><td>%s</td>"
+        "<td><input type='number' min='0' max='100' step='1' id='t_%s' value='%s'></td></tr>"
+        % (label, hint, col("now", i), col("night", i), col("day", i), key,
+           col("now", i) if col("now", i).isdigit() else 50)
+        for i, (key, label, hint) in enumerate(TUNE_KEYS))
+    return ("<h2>Picture tuning</h2><table class='tune'><tr><th></th><th>Now</th><th>Night profile</th>"
+            "<th>Day profile</th><th>New value (0-100)</th></tr>%s</table>"
+            "<div class='bar'><button onclick=\"tune('try')\">Try now</button>"
+            "<button onclick=\"tune('keep_night')\">Keep for night</button>"
+            "<button onclick=\"tune('keep_day')\">Keep for day</button>"
+            "<button onclick=\"tune('revert')\">Back to saved</button>"
+            "<span id='tune_msg' class='muted'></span></div>"
+            "<p class='muted'>Each change restarts the camera software: the video and the detector pause "
+            "for about 5 seconds. Judge the night values at night, on stars and noise.</p>" % rows)
+
+
+TUNE_JS = """
+async function tune(action) {
+  const v = {};
+  for (const k of ['sharpness','spatial_denoise_level','temporal_denoise_level']) {
+    const n = Number(document.getElementById('t_'+k).value);
+    if (!Number.isInteger(n) || n < 0 || n > 100) { alert('Values must be whole numbers from 0 to 100'); return; }
+    v[k] = n;
+  }
+  const msg = document.getElementById('tune_msg'), btns = document.querySelectorAll('#tuning button');
+  btns.forEach(b => b.disabled = true); msg.textContent = 'Working... (about 20 s)';
+  try {
+    const r = await fetch('/api/tune', {method:'POST', headers:{'Content-Type':'application/json'},
+                                        body: JSON.stringify({action: action, values: v})});
+    const text = await r.text();
+    const t = await fetch('/tuning.html'); if (t.ok) document.getElementById('tuning').innerHTML = await t.text();
+    document.getElementById('tune_msg').textContent = text;
+    const c = await fetch('/camera.html'); if (c.ok) { document.getElementById('camera').innerHTML = await c.text(); initCharts(); }
+    document.getElementById('live').src = '/live.mjpg?' + Date.now();
+  } catch (e) { msg.textContent = 'Failed: ' + e; btns.forEach(b => b.disabled = false); }
+}
+"""
+
+
 def live_page():
     body = ("<header><h1>Live view</h1><span class='sub'>live video (%d frames/s, a few seconds "
             "behind), camera status every minute</span>"
@@ -917,9 +1074,10 @@ def live_page():
             "<img class='big' id='live' src='/live.mjpg' alt='No video from the camera'>"
             "<p class='muted'>%s &middot; <a href='#' onclick=\"document.getElementById('live').src="
             "'/live.mjpg?'+Date.now();return false\">reconnect the video</a></p>"
-            "<div id='camera'>%s</div></div>"
-            % (VIDEO_FPS, html.escape(ARGS.source), camera_section() if ARGS.camera else ""))
-    return page("Live view", body, CHART_JS if ARGS.camera else "")
+            "<div id='tuning'>%s</div><div id='camera'>%s</div></div>"
+            % (VIDEO_FPS, html.escape(ARGS.source), tuning_panel() if ARGS.camera else "",
+               camera_section() if ARGS.camera else ""))
+    return page("Live view", body, (CHART_JS + TUNE_JS) if ARGS.camera else "")
 
 
 # --------------------------------------------------------------------------
@@ -996,6 +1154,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n"
                                      % len(jpg) + jpg + b"\r\n")
                 return
+            if path == "/tuning.html":
+                return self.send_html(tuning_panel() if ARGS.camera else "")
             if path == "/camera.html":
                 return self.send_html(camera_section() if ARGS.camera else "")
             if path == "/camera_history.csv":
@@ -1047,6 +1207,19 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(min(n, 10000)) or b"{}")
         except ValueError:
             return self.send_html("Bad request.", 400)
+        if self.path == "/api/tune":
+            vals = data.get("values") or {}
+            try:
+                values = {k: str(int(vals[k])) for k, _, _ in TUNE_KEYS}
+                if not all(0 <= int(v) <= 100 for v in values.values()):
+                    raise ValueError
+            except (KeyError, TypeError, ValueError):
+                return self.send_html("Values must be whole numbers from 0 to 100.", 400)
+            try:
+                msg = tune(str(data.get("action", "")), values)
+            except Exception as e:
+                return self.send_html("Failed: %s" % e, 500)
+            return self.send_bytes(msg.encode("utf-8"), "text/plain; charset=utf-8")
         base = str(data.get("base", ""))
         if self.path in ("/api/label", "/api/delete") and not BASE_RE.match(base):
             return self.send_html("Bad detection name.", 400)

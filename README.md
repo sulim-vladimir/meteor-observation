@@ -100,9 +100,11 @@ If the board has a different address or login, add `--host 192.168.1.50 --user r
 | `--exposure` | `1/25` | Exposure time. It must not be longer than 1/fps. |
 | `--resolution` | `1280x720` | Choose `2304x1296`, `1920x1080` or `1280x720`. Lower resolutions are easier on an old PC and have less noise per pixel. |
 | `--bitrate` | `6144` | Maximum bitrate in kbit/s. 6144 is the highest `rkipc` allows. |
-| `--sharpness` | `50` | Sharpening from 0 to 100. 0 turns it off. |
-| `--spatial-nr` | `50` | Spatial noise reduction from 0 to 100. Higher values give less grain and a slightly softer image. |
-| `--temporal-nr` | `50` | Temporal noise reduction from 0 to 100. Higher values give less noise, but faint fast meteors get dimmer. |
+| `--sharpness` | kept | Sharpening from 0 to 100. 0 turns it off; 50 is the factory value. |
+| `--spatial-nr` | kept | Spatial noise reduction from 0 to 100. Higher values give less grain and a slightly softer image. |
+| `--temporal-nr` | kept | Temporal noise reduction from 0 to 100. Higher values give less noise, but faint fast meteors get dimmer and leave a trail. |
+
+Given on the command line, these three apply to both the day and the night profile. Without them, each profile keeps its current values, for example ones you set in the web page (50 the first time).
 | `--gain` | `32` | Gain from 1 to 100. This has no effect at the moment (see the note above). |
 | `--station` | | Station name shown before the date and time on the video, up to 16 characters without spaces, for example `UA0005`. Later runs keep it; `--station ""` removes it. |
 | `--no-osd` | | Don't draw the date and time on the video. The text is white at night and dark blue by day, when white would disappear against sunlit buildings. |
@@ -356,7 +358,8 @@ When it starts, it also prints the address to open from a phone or another compu
 - **Each detection** has a page with the clip, the marked picture and the data. Mark it with **M** (meteor) or **F** (not a meteor); the page then moves on to the next one, so reviewing a night is quick. **U** clears the mark, **Del** deletes, and the arrow keys go to the previous or next detection.
 - **Steady track score:** for each clip, the server counts the most frames in a row in which one spot moves smoothly in a straight line. Real objects score high: the meteor of 5 December 2026 scored 24, while flickering windows and noise score 0–3. *Likely meteors* shows clips with 8 or more.
 - **Deleting** moves the files to `meteors/trash/`, so a mistake can be undone by moving them back. *Delete all 'not a meteor'* does this for every detection of the night marked as not a meteor.
-- **Live view** shows live video from the camera (about 5 frames per second, a few seconds behind), and below it the camera's status: mode, the exposure and gain the sensor is using right now, the board's clock, the settings, the next switch times and the switching log. Charts show the gain and exposure over the last 24 hours, with night mode shaded, so you can see, for example, which gain the camera chose for the night. The server reads all this from the board over SSH once a minute, and only reads: it changes nothing. The video is decoded only while someone is watching.
+- **Live view** shows live video from the camera (about 5 frames per second, a few seconds behind), and below it the camera's status: mode, the exposure and gain the sensor is using right now, the board's clock, the settings, the next switch times and the switching log. Charts show the gain and exposure over the last 24 hours, with night mode shaded, so you can see, for example, which gain the camera chose for the night. The server reads all this from the board over SSH once a minute. The video is decoded only while someone is watching.
+- **Picture tuning** (on the Live view page) sets sharpness and spatial and temporal noise reduction. *Try now* applies the values at once, so you can compare them in the live video; they last until the next day/night switch. *Keep for night* and *Keep for day* save them in that profile on the board, and later runs of the setup script keep them. *Back to saved* undoes a test. Each change restarts the camera software, so the video and the detector pause for about 5 seconds. Judge night values at night, on stars and noise. Not shown with `--readonly`.
 
 The marks are kept in `meteors/labels.json`. Converted videos, thumbnails, scores and the camera readings (`camera_history.csv`, kept for 14 days) are in `meteors/.web/`; that folder is safe to delete, and the server makes them again.
 
