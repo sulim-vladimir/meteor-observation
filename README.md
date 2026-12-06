@@ -180,8 +180,10 @@ The setup script prints the upcoming switch times so you can check them. To chan
 1. For every pixel, the script keeps track of the background brightness and the noise level.
 2. Pixels that suddenly become brighter than the background are grouped into an "event".
 3. Two tests then decide whether the event is saved; by default, passing either one is enough:
-   - **The original test** follows the brightest spot in each frame. It passes if the spot moves along a straight line, fast enough, and the event lasts between 3 frames and a few seconds.
+   - **The original test** follows the brightest spot in each frame. It passes if the spot moves forward along a straight line, fast enough but never jumping more than `--max-step` pixels between frames, and the event lasts between 3 frames and a few seconds.
    - **The steady-track test** follows only the *new* light in each frame: the moving head of a meteor, not the glowing trail it can leave behind. It passes if one spot moves smoothly in a straight line for at least 5 frames, with no sudden jumps or turns. Flickering lit windows and noise don't do that.
+
+   On the evening of 6 December 2026 (overcast, people switching lights on), the original test saved 118 false detections in two hours: in a few frames, the brightest spot jumped between windows hundreds of pixels apart that happened to line up. The step limit and the forward-only rule now reject that.
 
    The two tests catch different things. On the night of 5 December 2026, the original test let through dozens of flickering windows and nearly missed the one real meteor (its fading trail made the track look less straight), while the steady-track test found the meteor and rejected everything else. `--strict` saves only what passes the steady-track test; it gives far fewer false detections, but use it only once you trust it on your own sky.
 
@@ -280,7 +282,7 @@ Everything is saved to the `--out` folder, which is `meteors/` by default. Each 
 | `--show` | | Show detected pixels in a window while running |
 | `--flip` | | Rotate the frame 180°, for a camera mounted upside down |
 | `--start`, `--stop` | | Observing window in `HH:MM` format. Both must be given. |
-| `--mask` | | A black-and-white PNG: white areas are analysed, black areas are ignored. Use it to hide trees, street lights or buildings. Any size works, because it is scaled to fit the frame. |
+| `--mask` | `meteors/mask.png` if it exists | A black-and-white PNG: white areas are analysed, black areas are ignored. Use it to hide trees, street lights or buildings. Any size works, because it is scaled to fit the frame. The easiest way to make one is the *Mask* page of the web server. The detector reads the file again when it changes, so no restart is needed. |
 | `--fps` | `25` | Frame rate to use if the source does not report one |
 | `--proc-width` | `960` | The frame is scaled down to this width for analysis |
 | `--pre`, `--post` | `1.5`, `1.0` | Seconds of clip to keep before and after the meteor |
@@ -303,6 +305,7 @@ Run with `-v` to see why events were rejected, and with `--show` to see which pi
 | `--min-frames` | `3` | The shortest event, in frames (original test) |
 | `--min-track` | `5` | The fewest frames of steady straight motion (steady-track test) |
 | `--strict` | | Save only events that pass the steady-track test |
+| `--max-step` | `60` | The largest move between two frames, in pixels at an analysis width of 960 (both tests). 60 is about 125° per second with the stock lens, faster than any meteor. |
 | `--max-duration` | `4.0` | The longest event, in seconds |
 | `--min-length` | `15` | The shortest track, in pixels |
 | `--min-speed` | `1.5` | The lowest speed, in pixels per frame |
@@ -359,6 +362,7 @@ When it starts, it also prints the address to open from a phone or another compu
 - **Steady track score:** for each clip, the server counts the most frames in a row in which one spot moves smoothly in a straight line. Real objects score high: the meteor of 5 December 2026 scored 24, while flickering windows and noise score 0–3. *Likely meteors* shows clips with 8 or more.
 - **Deleting** moves the files to `meteors/trash/`, so a mistake can be undone by moving them back. *Delete all 'not a meteor'* does this for every detection of the night marked as not a meteor.
 - **Live view** shows live video from the camera (about 5 frames per second, a few seconds behind), and below it the camera's status: mode, the exposure and gain the sensor is using right now, the board's clock, the settings, the next switch times and the switching log. Charts show the gain and exposure over the last 24 hours, with night mode shaded, so you can see, for example, which gain the camera chose for the night. The server reads all this from the board over SSH once a minute. The video is decoded only while someone is watching.
+- **Mask** draws the areas the detector ignores, over a fresh picture from the camera. A *line* ignores everything below it (click along the rooftops); a *shape* ignores everything inside it (the window frame, a lamp). Dots show where the detections of the last 48 hours started and ended, so you can see what needs covering. *Save mask* writes `meteors/mask.png` (and `mask.json`, so the shapes can be edited later), and the running detector uses it within a minute.
 - **Picture tuning** (on the Live view page) sets sharpness and spatial and temporal noise reduction. *Try now* applies the values at once, so you can compare them in the live video; they last until the next day/night switch. *Keep for night* and *Keep for day* save them in that profile on the board, and later runs of the setup script keep them. *Back to saved* undoes a test. Each change restarts the camera software, so the video and the detector pause for about 5 seconds. Judge night values at night, on stars and noise. Not shown with `--readonly`.
 
 The marks are kept in `meteors/labels.json`. Converted videos, thumbnails, scores and the camera readings (`camera_history.csv`, kept for 14 days) are in `meteors/.web/`; that folder is safe to delete, and the server makes them again.

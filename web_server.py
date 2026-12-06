@@ -417,7 +417,7 @@ nav a.on .muted{color:#e6efff}
 .b.meteor{background:#238636;color:#fff} .b.false{background:#6e3630;color:#fff}
 .b.likely{background:#9e6a03;color:#fff}
 .wrap{padding:12px 18px;max-width:1300px}
-video,.big{width:100%;max-width:1280px;background:#000;border-radius:6px;display:block}
+video,.big{width:100%;max-width:1280px;aspect-ratio:16/9;background:#000;border-radius:6px;display:block}
 table{border-collapse:collapse;margin:10px 0} td{padding:2px 14px 2px 0;vertical-align:top}
 button,a.btn{font:inherit;padding:6px 14px;border-radius:6px;border:1px solid #3b434e;background:#2b323c;
  color:#d6dbe1;cursor:pointer;margin:4px 6px 4px 0;display:inline-block;text-decoration:none;line-height:1.4}
@@ -493,7 +493,8 @@ def index_page(params):
 
     last = items[0]["local"].strftime("%Y-%m-%d %H:%M") if items else "none yet"
     head = ("<header><h1>Meteor detections</h1><span class='sub'>%d in total, latest %s</span>"
-            "<a class='btn' href='/live'>Live view</a></header>" % (len(items), last))
+            "<a class='btn' href='/live'>Live view</a><a class='btn' href='/mask'>Mask</a></header>"
+            % (len(items), last))
     nav = ["<a class='%s' href='/%s'>%s <span class='muted'>%d%s</span></a>"
            % ("on" if n == night else "", qs(night=n, show=show if show != "all" else ""),
               n, c, (", %d meteor%s" % (m, "s" if m != 1 else "")) if m else "")
@@ -539,7 +540,8 @@ def detail_page(base, params):
     back = "/" + q
     after = older or newer or back        # where to go after marking or deleting
 
-    video = ("<video src='/video/%s' controls autoplay loop muted playsinline></video>" % d["base"]
+    poster = (" poster='/file/%s'" % d["stack"]) if d["stack"] else ""
+    video = ("<video src='/video/%s'%s controls autoplay loop muted playsinline></video>" % (d["base"], poster)
              if d["clip"] else "<p class='muted'>No clip saved.</p>")
     pics = " ".join("<a class='btn' href='/file/%s' target='_blank'>%s</a>" % (n, t)
                     for n, t in ((d["mark"], "Marked picture"), (d["stack"], "Combined picture"),
@@ -1070,7 +1072,8 @@ async function tune(action) {
 def live_page():
     body = ("<header><h1>Live view</h1><span class='sub'>live video (%d frames/s, a few seconds "
             "behind), camera status every minute</span>"
-            "<a class='btn' href='/'>&larr; Detections</a></header><div class='wrap'>"
+            "<a class='btn' href='/'>&larr; Detections</a><a class='btn' href='/mask'>Mask</a>"
+            "</header><div class='wrap'>"
             "<img class='big' id='live' src='/live.mjpg' alt='No video from the camera'>"
             "<p class='muted'>%s &middot; <a href='#' onclick=\"document.getElementById('live').src="
             "'/live.mjpg?'+Date.now();return false\">reconnect the video</a></p>"
@@ -1078,6 +1081,158 @@ def live_page():
             % (VIDEO_FPS, html.escape(ARGS.source), tuning_panel() if ARGS.camera else "",
                camera_section() if ARGS.camera else ""))
     return page("Live view", body, (CHART_JS + TUNE_JS) if ARGS.camera else "")
+
+
+# --------------------------------------------------------------------------
+# Mask: areas the detector ignores (buildings, window frame, lamps)
+# --------------------------------------------------------------------------
+
+def mask_paths():
+    return os.path.join(ARGS.dir, "mask.json"), os.path.join(ARGS.dir, "mask.png")
+
+
+def shape_polygon(shape, w, h):
+    """The filled polygon of a shape. 'below': a line drawn across the picture, everything
+    under it (the line is carried on to the side edges). 'inside': a closed outline."""
+    pts = [(float(x), float(y)) for x, y in shape["pts"]]
+    if shape["kind"] == "below":
+        pts.sort()
+        return [(0, h), (0, pts[0][1])] + pts + [(w, pts[-1][1]), (w, h)]
+    return pts
+
+
+def save_mask(data):
+    import cv2
+    import numpy as np
+    w, h = int(data.get("w", 0)), int(data.get("h", 0))
+    if not (16 <= w <= 4096 and 16 <= h <= 4096):
+        raise ValueError("bad picture size")
+    shapes = []
+    for sh in data.get("shapes") or []:
+        kind = sh.get("kind")
+        pts = [(min(max(float(x), 0), w), min(max(float(y), 0), h)) for x, y in sh.get("pts", [])]
+        if kind not in ("below", "inside") or len(pts) < (1 if kind == "below" else 3) or len(pts) > 500:
+            raise ValueError("bad shape")
+        shapes.append({"kind": kind, "pts": [[round(x, 1), round(y, 1)] for x, y in pts]})
+    jpath, ppath = mask_paths()
+    with LOCK:
+        if not shapes:
+            for f in (jpath, ppath):
+                if os.path.exists(f):
+                    os.remove(f)
+            return "Mask removed: the detector analyses the whole picture."
+        img = np.full((h, w), 255, np.uint8)
+        for sh in shapes:
+            poly = np.round(np.array(shape_polygon(sh, w, h))).astype(np.int32)
+            cv2.fillPoly(img, [poly], 0)
+        cv2.imwrite(ppath + ".tmp.png", img)
+        os.replace(ppath + ".tmp.png", ppath)
+        save_json(jpath, {"w": w, "h": h, "shapes": shapes})
+    return "Saved: %.0f%% of the picture ignored. The detector picks it up within a minute." % (
+        100.0 * (1 - (img > 127).mean()))
+
+
+def mask_data():
+    """The saved shapes, and where recent detections started and ended (to show what to cover)."""
+    jpath, _ = mask_paths()
+    data = load_json(jpath) or {"shapes": []}
+    since = datetime.datetime.utcnow() - datetime.timedelta(hours=48)
+    pts = []
+    for r in read_csv().values():
+        try:
+            t = datetime.datetime.strptime(r["utc_time"][:19], "%Y-%m-%d %H:%M:%S")
+            if t >= since:
+                pts.append([float(r["x0"]), float(r["y0"])])
+                pts.append([float(r["x1"]), float(r["y1"])])
+        except (KeyError, ValueError, TypeError):
+            pass
+    data["points"] = pts
+    return data
+
+
+MASK_JS = r"""
+const img = document.getElementById('pic'), cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+let shapes = [], cur = [], pts = [], W = 1280, H = 720, dirty = false;
+const tool = () => document.querySelector('input[name=tool]:checked').value;
+const msg = t => document.getElementById('msg').textContent = t;
+function poly(s){
+  let p = s.pts.map(q => [q[0], q[1]]);
+  if (s.kind === 'below') { p.sort((a, b) => a[0] - b[0]);
+    p = [[0, H], [0, p[0][1]], ...p, [W, p[p.length-1][1]], [W, H]]; }
+  return p; }
+function path(p, close){ ctx.beginPath(); p.forEach((q, i) => i ? ctx.lineTo(q[0], q[1]) : ctx.moveTo(q[0], q[1]));
+  if (close) ctx.closePath(); }
+function draw(){
+  ctx.clearRect(0, 0, W, H); const lw = Math.max(2, W / 500);
+  for (const s of shapes){ path(poly(s), true); ctx.fillStyle = 'rgba(230,40,40,0.38)'; ctx.fill();
+    ctx.lineWidth = lw; ctx.strokeStyle = '#ff5c5c'; ctx.stroke(); }
+  if (document.getElementById('dots').checked){ ctx.fillStyle = '#00e5ff';
+    for (const q of pts){ ctx.beginPath(); ctx.arc(q[0], q[1], lw * 1.6, 0, 7); ctx.fill(); } }
+  if (cur.length){
+    const s = {kind: tool(), pts: cur};
+    if (cur.length > 1 || s.kind === 'below'){ path(poly(s), true);
+      ctx.fillStyle = 'rgba(255,210,0,0.25)'; ctx.fill(); }
+    path(s.kind === 'below' ? cur.slice().sort((a, b) => a[0] - b[0]) : cur, false);
+    ctx.lineWidth = lw; ctx.strokeStyle = '#ffd200'; ctx.stroke();
+    ctx.fillStyle = '#ffd200'; for (const q of cur){ ctx.beginPath(); ctx.arc(q[0], q[1], lw * 2, 0, 7); ctx.fill(); } }
+  document.getElementById('finish').disabled = !cur.length;
+}
+function finish(){
+  if (!cur.length) return;
+  if (tool() === 'inside' && cur.length < 3){ msg('A shape needs at least 3 points.'); return; }
+  shapes.push({kind: tool(), pts: cur}); cur = []; dirty = true; msg('Not saved yet.'); draw(); }
+cv.addEventListener('click', e => {
+  const r = cv.getBoundingClientRect();
+  cur.push([(e.clientX - r.left) * W / r.width, (e.clientY - r.top) * H / r.height]); draw(); });
+cv.addEventListener('dblclick', e => { e.preventDefault(); cur.pop(); finish(); });
+document.addEventListener('keydown', e => {
+  if (e.key === 'Enter') finish();
+  else if (e.key === 'Escape'){ cur = []; draw(); }
+  else if (e.key === 'Backspace' && cur.length){ e.preventDefault(); cur.pop(); draw(); } });
+document.querySelectorAll('input[name=tool]').forEach(r => r.onchange = draw);
+document.getElementById('dots').onchange = draw;
+function undo(){ if (cur.length) cur = []; else shapes.pop(); dirty = true; msg('Not saved yet.'); draw(); }
+function clearAll(){ if (!shapes.length || confirm('Remove all shapes?')){ shapes = []; cur = []; dirty = true;
+  msg('Not saved yet.'); draw(); } }
+async function save(){
+  finish();
+  const r = await fetch('/api/mask', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({w: W, h: H, shapes: shapes})});
+  msg(await r.text()); if (r.ok) dirty = false; }
+function newPicture(){ img.src = '/live.jpg?' + Date.now(); }
+window.addEventListener('beforeunload', e => { if (dirty) { e.preventDefault(); e.returnValue = ''; } });
+img.onload = () => { W = img.naturalWidth; H = img.naturalHeight; cv.width = W; cv.height = H; draw(); };
+img.onerror = () => msg('No picture from the camera.');
+fetch('/mask.json').then(r => r.json()).then(d => { shapes = d.shapes || []; pts = d.points || [];
+  if (img.complete && img.naturalWidth) img.onload(); });
+"""
+
+
+def mask_page():
+    body = ("<header><h1>Mask</h1><span class='sub'>areas the detector ignores</span>"
+            "<a class='btn' href='/'>&larr; Detections</a><a class='btn' href='/live'>Live view</a></header>"
+            "<div class='wrap'>"
+            "<p style='margin-top:0'><label><input type='radio' name='tool' value='below' checked> "
+            "<b>Line</b>: ignore everything below it (click along the rooftops)</label> &nbsp; "
+            "<label><input type='radio' name='tool' value='inside'> <b>Shape</b>: ignore everything "
+            "inside it (click around the window frame, a lamp)</label></p>"
+            "<div style='position:relative;max-width:1280px'>"
+            "<img id='pic' class='big' src='/live.jpg' alt=''>"
+            "<canvas id='cv' style='position:absolute;inset:0;width:100%%;height:100%%;cursor:crosshair'>"
+            "</canvas></div>"
+            "<p><button id='finish' onclick='finish()'>Finish line / shape (Enter)</button>"
+            "<button onclick='undo()'>Undo</button><button onclick='clearAll()'>Clear all</button>"
+            "<button class='meteor' onclick='save()'%s>Save mask</button>"
+            "<button onclick='newPicture()'>New picture</button> &nbsp; "
+            "<label><input type='checkbox' id='dots' checked> show detections of the last 48 h</label></p>"
+            "<p id='msg' class='muted'></p>"
+            "<p class='muted small'>Click to add points; double-click, or Enter, finishes the line or "
+            "shape. Backspace removes the last point, Esc drops the unfinished one. Red: ignored. "
+            "Blue dots: where detections of the last two days started and ended, mostly flickering "
+            "windows and the window frame. Nothing changes until you press Save; the detector reads "
+            "the new mask within a minute, without a restart. The date/time text at the bottom left "
+            "is always ignored.</p></div>" % (" disabled" if ARGS.readonly else ""))
+    return page("Mask", body, MASK_JS)
 
 
 # --------------------------------------------------------------------------
@@ -1145,6 +1300,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_html(index_page(params))
             if path == "/live":
                 return self.send_html(live_page())
+            if path == "/mask":
+                return self.send_html(mask_page())
+            if path == "/mask.json":
+                return self.send_bytes(json.dumps(mask_data()).encode("utf-8"), "application/json")
             if path == "/live.mjpg":
                 self.send_response(200)
                 self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
@@ -1204,9 +1363,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_html("The server is read-only.", 403)
         try:
             n = int(self.headers.get("Content-Length") or 0)
-            data = json.loads(self.rfile.read(min(n, 10000)) or b"{}")
+            data = json.loads(self.rfile.read(min(n, 200000)) or b"{}")
         except ValueError:
             return self.send_html("Bad request.", 400)
+        if self.path == "/api/mask":
+            try:
+                return self.send_bytes(save_mask(data).encode("utf-8"), "text/plain; charset=utf-8")
+            except (TypeError, ValueError, KeyError) as e:
+                return self.send_html("Bad mask: %s" % e, 400)
         if self.path == "/api/tune":
             vals = data.get("values") or {}
             try:

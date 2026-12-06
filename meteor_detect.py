@@ -210,18 +210,14 @@ class MeteorDetector(object):
         self.pw = int(round(w * self.scale))
         self.ph = int(round(h * self.scale))
 
+        # mask: --mask, or <out>/mask.png (drawn on the web page) when it exists; it is read
+        # again whenever the file changes, so a new mask works without a restart
+        if args.mask and not os.path.exists(args.mask):
+            raise IOError("Could not open the mask " + args.mask)
+        self.mask_path = args.mask or os.path.join(out_dir, "mask.png")
+        self.mask_mtime = None
         self.mask = None
-        if args.mask:
-            m = cv2.imread(args.mask, cv2.IMREAD_GRAYSCALE)
-            if m is None:
-                raise IOError("Could not open the mask " + args.mask)
-            m = cv2.resize(m, (self.pw, self.ph), interpolation=cv2.INTER_NEAREST)
-            self.mask = (m > 127).astype(np.uint8)
-        if args.osd_mask:
-            # the camera's date/time overlay (bottom-left) changes every second: ignore it
-            if self.mask is None:
-                self.mask = np.ones((self.ph, self.pw), np.uint8)
-            self.mask[int(self.ph * 0.90):, :int(self.pw * 0.45)] = 0
+        self.load_mask()
 
         self.pre = int(args.pre * fps)
         self.post = int(args.post * fps)
@@ -240,8 +236,38 @@ class MeteorDetector(object):
         self.found = 0
         self.last_hits = None
 
+    def load_mask(self):
+        """Reads the mask file (white - analyse, black - ignore) and adds the date/time overlay."""
+        try:
+            mtime = os.path.getmtime(self.mask_path)
+        except OSError:
+            mtime = None
+        if self.mask is not None and mtime == self.mask_mtime:
+            return
+        first = self.mask_mtime is None and self.mask is None
+        self.mask_mtime = mtime
+        mask = None
+        if mtime is not None:
+            m = cv2.imread(self.mask_path, cv2.IMREAD_GRAYSCALE)
+            if m is None:
+                log("Could not read the mask %s - not used" % self.mask_path)
+            else:
+                m = cv2.resize(m, (self.pw, self.ph), interpolation=cv2.INTER_NEAREST)
+                mask = (m > 127).astype(np.uint8)
+                log("Mask %s: %.0f%% of the picture ignored" % (self.mask_path, 100.0 * (1 - mask.mean())))
+        elif not first:
+            log("Mask %s removed - analysing the whole picture" % self.mask_path)
+        if self.a.osd_mask:
+            # the camera's date/time overlay (bottom-left) changes every second: ignore it
+            if mask is None:
+                mask = np.ones((self.ph, self.pw), np.uint8)
+            mask[int(self.ph * 0.90):, :int(self.pw * 0.45)] = 0
+        self.mask = mask
+
     # ---- main step ----
     def process(self, ts, frame):
+        if self.idx % 250 == 0 and self.idx:
+            self.load_mask()
         gray = frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         self.history.append((self.idx, ts, gray))
         if self.scale < 1.0:
@@ -344,7 +370,7 @@ class MeteorDetector(object):
         """The longest chain of spots, one per frame (a single missed frame is allowed), that
         moves smoothly in a straight line. Flickering windows and noise do not form one."""
         k = self.pw / 960.0
-        lo, hi = 1.0 * k, 60.0 * k              # px per frame at the analysis width
+        lo, hi = 1.0 * k, self.a.max_step * k   # px per frame at the analysis width
         frames = dict(heads)
         best = []
         for i0 in sorted(frames):
@@ -441,11 +467,23 @@ class MeteorDetector(object):
             corr = 0.0
 
         k = self.pw / 960.0                    # thresholds are set for an analysis width of 960
+        # frame-to-frame motion: a meteor moves forward along its line and never jumps across
+        # the picture (flickering windows far apart can line up by chance in a few frames)
+        order = np.argsort(t, kind="stable")
+        dt = np.maximum(np.diff(t[order]), 1.0)
+        jump = float((np.hypot(*np.diff(xy[order], axis=0).T) / dt).max()) if len(pts) > 1 else 0.0
+        dp = np.diff(proj[order])
+        if proj[order][-1] < proj[order][0]:
+            dp = -dp
+        back = float(max(0.0, -dp.min())) if len(dp) else 0.0
         ok = (length >= self.a.min_length * k and
               rms <= 2.5 + 0.08 * length and
               speed >= self.a.min_speed * k and
-              corr >= 0.85)
-        why = "frames=%d length=%.0f speed=%.1f deviation=%.1f corr=%.2f" % (len(pts), length, speed, rms, corr)
+              corr >= 0.85 and
+              jump <= self.a.max_step * k and
+              back <= 3.0 * k)
+        why = "frames=%d length=%.0f speed=%.1f deviation=%.1f corr=%.2f jump=%.0f back=%.1f" % (
+            len(pts), length, speed, rms, corr, jump, back)
         if not ok:
             return {"ok": False, "why": why}
         i0, i1 = int(np.argmin(proj)), int(np.argmax(proj))
@@ -767,7 +805,8 @@ def main():
     p.add_argument("--flip", action="store_true", help="rotate the frame 180° (camera mounted upside down)")
     p.add_argument("--start", help="start of observing, HH:MM (e.g. 17:00)")
     p.add_argument("--stop", help="end of observing, HH:MM (e.g. 07:00)")
-    p.add_argument("--mask", help="b/w PNG: white - analyse, black - ignore (trees, street lights)")
+    p.add_argument("--mask", help="b/w PNG: white - analyse, black - ignore (trees, street lights); "
+                                   "default <out>/mask.png if it exists (draw it on the web page)")
     p.add_argument("--fps", type=float, default=25.0, help="frame rate, if the source does not report it")
     p.add_argument("--proc-width", type=int, default=960, help="frame width used for analysis")
     p.add_argument("--sigma", type=float, default=5.0,
@@ -785,6 +824,9 @@ def main():
     p.add_argument("--strict", action="store_true",
                    help="save only events that pass the steady-track test (fewer false detections; "
                         "by default an event passing either test is saved)")
+    p.add_argument("--max-step", type=float, default=60.0,
+                   help="max. motion between frames, px at an analysis width of 960 (both tests; "
+                        "60 px is about 125 degrees per second with the stock lens)")
     p.add_argument("--max-duration", type=float, default=4.0, help="max. duration, s")
     p.add_argument("--min-length", type=float, default=15.0,
                    help="min. track length, px (for an analysis width of 960)")
