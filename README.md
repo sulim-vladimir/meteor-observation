@@ -208,7 +208,7 @@ python meteor_detect.py --source rtsp://192.168.1.50/live/0
 python meteor_detect.py --show                           # also show a window with detected pixels in red
 ```
 
-The script reconnects on its own if the stream drops, for example when the camera switches between day and night mode. It also reconnects if almost no frames arrive for 20 seconds, which is what happens after the computer wakes from sleep. It can't observe while the computer sleeps, though: on a laptop, start it with `systemd-inhibit --what=handle-lid-switch:sleep python meteor_detect.py` so that closing the lid doesn't put it to sleep (Linux). Every 10 minutes it prints how many meteors it has found so far. Press `Ctrl+C` to stop.
+The script reconnects on its own if the stream drops, for example when the camera switches between day and night mode. It also reconnects if almost no frames arrive for 20 seconds, which is what happens after the computer wakes from sleep. It can't observe while the computer sleeps, though: see [Keeping a laptop awake](#keeping-a-laptop-awake). Every 10 minutes it prints how many meteors it has found so far. Press `Ctrl+C` to stop.
 
 **Files: check recorded video**
 
@@ -218,6 +218,35 @@ python meteor_detect.py --source night.mp4         # a single file
 ```
 
 Supported formats are `.mp4`, `.avi`, `.mkv`, `.mov`, `.ts`, `.flv`, `.h264` and `.h265`. Use this with recordings from the board's microSD card (`--record-sd`). Each file's time is worked out from its last-modified time minus its length, so the times are only as accurate as the file dates.
+
+### Keeping a laptop awake
+
+The detector can only watch while the computer is awake. On the night of 5 December 2026, closing the laptop's lid put it to sleep at 01:13, and the rest of the night was lost. Closing the lid is fine as long as sleep is blocked; the screen still switches off.
+
+**Linux, only while the detector runs (recommended).** Start the detector through `systemd-inhibit`. While it runs, neither closing the lid nor being idle puts the laptop to sleep; once it stops, the normal settings apply again. No admin rights are needed.
+
+```bash
+systemd-inhibit --what=handle-lid-switch:sleep --why="Meteor detector" python meteor_detect.py
+```
+
+Check that it works with `systemd-inhibit --list` in another terminal: the detector should be listed.
+
+**Linux, permanently.** Edit `/etc/systemd/logind.conf` (with `sudo`) and set these lines, removing the `#` in front of them:
+
+```ini
+HandleLidSwitch=ignore
+HandleLidSwitchExternalPower=ignore
+```
+
+Then reboot. On Ubuntu, also turn off *Settings → Power → Automatic Suspend* (or run `gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type 'nothing'`), so that the laptop doesn't sleep when idle either.
+
+**Windows.** In *Control Panel → Power Options → Choose what closing the lid does*, set *When I close the lid* to *Do nothing* for *Plugged in*. Also set the computer to never sleep when plugged in, in *Change when the computer sleeps*, or from the command line:
+
+```bat
+powercfg /change standby-timeout-ac 0
+```
+
+Keep the laptop plugged in overnight; on battery it may still sleep when the battery runs low.
 
 ### Output
 
@@ -349,7 +378,7 @@ This recreates the day and night settings, the UTC overlay, the switching script
 
 1. Clone the repository.
 2. Install the Python packages listed under [Requirements](#requirements), and ffmpeg for the web page (`sudo apt install ffmpeg` on Ubuntu).
-3. Start the detector, on a laptop with lid-close sleep blocked: `systemd-inhibit --what=handle-lid-switch:sleep python meteor_detect.py`
+3. Start the detector, on a laptop with sleep blocked (see [Keeping a laptop awake](#keeping-a-laptop-awake)): `systemd-inhibit --what=handle-lid-switch:sleep python meteor_detect.py`
 
 These folders are not in git, so copy them to safety before reinstalling if you want to keep them:
 

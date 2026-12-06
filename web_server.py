@@ -342,6 +342,7 @@ header h1{font-size:18px;margin:0;font-weight:600} header .sub{color:#8b949e}
 nav{padding:10px 18px;display:flex;flex-wrap:wrap;gap:6px}
 nav a{padding:3px 10px;border:1px solid #30363d;border-radius:14px;color:#c9d1d9}
 nav a.on{background:#1f6feb;border-color:#1f6feb;color:#fff}
+nav a.on .muted{color:#e6efff}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px;padding:6px 18px 30px}
 .card{background:#161b22;border:1px solid #30363d;border-radius:8px;overflow:hidden;color:inherit}
 .card:hover{border-color:#58a6ff;text-decoration:none}
